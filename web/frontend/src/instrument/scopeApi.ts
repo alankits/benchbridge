@@ -1,0 +1,43 @@
+import type { ScopeState } from './scopeModel'
+
+export type ApiEnvelope<T> = { status: 'ok' | 'refused' | 'error'; data?: T; call_id?: number; reason?: string; source?: string }
+export type Waveform = { channel: number; points: number; min_v: number; max_v: number; time_s: number[]; voltage_v: number[] }
+export type Measurement = { channel: number; quantity: string; value: number | null; unit: string }
+export type ScopeCommand =
+  | { method: 'POST'; path: '/api/v1/scope/channel'; body: { channel: number; enabled?: boolean; scale_v?: number; offset_v?: number; coupling?: 'DC' | 'AC'; probe?: number } }
+  | { method: 'POST'; path: '/api/v1/scope/timebase'; body: { scale_s: number } }
+  | { method: 'POST'; path: '/api/v1/scope/horizontal'; body: { position_s: number } }
+  | { method: 'POST'; path: '/api/v1/scope/trigger'; body: { source: number; level_v: number; slope: 'POS' | 'NEG'; sweep?: 'AUTO' | 'NORM' } }
+  | { method: 'POST'; path: '/api/v1/scope/trigger/sweep'; body: { mode: 'AUTO' | 'NORM' } }
+  | { method: 'POST'; path: '/api/v1/scope/trigger/force'; body: Record<string, never> }
+  | { method: 'POST'; path: '/api/v1/scope/math'; body: { operation: 'ADD' | 'SUBT' | 'MULT'; enabled: boolean; source1: number; source2: number } }
+  | { method: 'POST'; path: '/api/v1/scope/fft'; body: { enabled: boolean; source: number } }
+  | { method: 'POST'; path: '/api/v1/scope/cursors'; body: { enabled: boolean; x1_s?: number | null; x2_s?: number | null; y1_v?: number | null; y2_v?: number | null } }
+  | { method: 'POST'; path: '/api/v1/scope/setup/slot'; body: { action: 'save' | 'recall'; slot: number } }
+  | { method: 'POST'; path: '/api/v1/scope/wgen'; body: { enabled: boolean; function: 'SIN' | 'SQU' | 'RAMP' | 'DC'; freq_hz: number; vpp: number; offset_v: number } }
+  | { method: 'POST'; path: '/api/v1/scope/acquire'; body: { mode: 'RUN' | 'STOP' | 'SINGLE' | 'AUTOSCALE' | 'NORM' | 'PEAK' | 'AVER' | 'HRES' } }
+  | { method: 'POST'; path: '/api/v1/scope/default' | '/api/v1/scope/display/clear'; body: Record<string, never> }
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(url, init)
+  if (!response.ok) {
+    const body = await response.json().catch(() => null) as { detail?: string; error?: { message?: string } } | null
+    throw new Error(body?.detail ?? body?.error?.message ?? `Request failed (${response.status})`)
+  }
+  return response.json() as Promise<T>
+}
+
+export const scopeApi = {
+  state: () => request<ScopeState>('/api/v1/scope/state'),
+  cursors: () => request<ScopeState['cursors']>('/api/v1/scope/cursors'),
+  measure: (channel = 1, quantity = 'vpp') => request<ApiEnvelope<Measurement>>(`/api/v1/scope/measure?channel=${channel}&quantity=${encodeURIComponent(quantity)}`),
+  waveform: (channel = 1, points = 1000) => request<ApiEnvelope<Waveform>>(`/api/v1/scope/waveform?channel=${channel}&points=${points}`),
+  screenshot: () => request<ApiEnvelope<{ path: string; url: string }>>('/api/v1/scope/screenshot', { method: 'POST' }),
+  command: (command: ScopeCommand) => request<ApiEnvelope<Record<string, unknown>>>(command.path, {
+    method: command.method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(command.body),
+  }),
+  get: <T,>(path: string) => request<T>(path),
+  post: <T,>(path: string, body?: unknown) => request<T>(path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}),
+  }),
+}

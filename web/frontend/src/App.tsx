@@ -1,0 +1,354 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
+import {
+  Activity, ArrowUpRight, Bot, Check, ChevronDown, CircleHelp,
+  Cpu, LoaderCircle, MessageSquareText, Radio,
+  RotateCcw, Send, ShieldCheck, TerminalSquare, Zap,
+} from 'lucide-react'
+import ScopeControls from './instrument/ScopeControls'
+import ScopeDisplay from './instrument/ScopeDisplay'
+import { type LocalCommand, type ScopeState } from './instrument/scopeModel'
+import { useInstrumentSync } from './instrument/useInstrumentSync'
+import type { ScopeCommand } from './instrument/scopeApi'
+
+type BenchStatus = {
+  backend: 'sim' | 'hardware'
+  model: string
+  identity: string
+  limits: Record<string, unknown>
+}
+type ToolCall = {
+  call_id: number | null
+  tool: string
+  args: Record<string, unknown>
+  status: string
+  result: unknown
+}
+type Measurement = {
+  id: number
+  call_id: number
+  instrument_id: string
+  quantity: string
+  value: number | null
+  unit: string
+  settings_json: string
+}
+type AuditCall = {
+  call_id: number
+  timestamp: string
+  tool: string
+  status: string
+  duration_ms: number
+  arguments_json: string
+  refusal_reason?: string | null
+}
+type Telemetry = {
+  calls: AuditCall[]
+  measurements: Measurement[]
+  latest_screenshot: { url: string; path: string; call_id: number; sha256: string } | null
+}
+type ChatMessage = {
+  id: number
+  role: 'user' | 'assistant'
+  text: string
+  calls?: ToolCall[]
+  citation?: { passed: boolean; details: string }
+}
+type ChatResponse = {
+  reply: string
+  tool_calls: ToolCall[]
+  citation_check: { passed: boolean; details: string }
+  latest_screenshot: string | null
+}
+
+const initialMessage: ChatMessage = {
+  id: 1,
+  role: 'assistant',
+  text: 'Bench is ready. Ask me to characterize a channel, capture a trace, or inspect a measurement. I’ll use the connected scope tools and attach call IDs to the report.',
+}
+const quickPrompts = [
+  'Characterise CH1',
+  'Take a screenshot',
+  'Test safety refusal (CH9)',
+  'Auto Scale & characterise CH1',
+  'Set Gen Out: 2 kHz, 2 Vpp sine',
+]
+
+function displayInstrument(identity?: string) {
+  if (!identity) return 'Scope connecting…'
+  const parts = identity.split(',')
+  const model = parts[1]?.trim() || 'Oscilloscope'
+  const serial = parts[2]?.trim() || 'Unknown serial'
+  return `${model} · ${serial}`
+}
+
+function formatTime(value?: string) {
+  if (!value) return '—'
+  const date = new Date(value.endsWith('Z') ? value : `${value}Z`)
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+}
+
+function ToolPill({ call }: { call: ToolCall }) {
+  const ok = call.status === 'ok'
+  const statusClass = ok ? 'text-emerald-300 bg-emerald-400/10 border-emerald-400/20' : call.status === 'refused' ? 'text-rose-300 bg-rose-400/10 border-rose-400/20' : 'text-amber-300 bg-amber-400/10 border-amber-400/20'
+  return (
+    <details className="tool-pill group">
+      <summary>
+        <TerminalSquare size={13} className="text-slate-500" />
+        <span className="font-mono text-[11px] text-slate-300">{call.tool}</span>
+        {call.call_id != null && <span className="call-id">#{call.call_id}</span>}
+        <span className={`rounded-full border px-1.5 py-0.5 text-[9px] uppercase tracking-[.12em] ${statusClass}`}>{call.status}</span>
+        <ChevronDown size={12} className="ml-auto text-slate-600 transition group-open:rotate-180" />
+      </summary>
+      <div className="tool-detail">
+        <div><span>Arguments</span><pre>{JSON.stringify(call.args, null, 2)}</pre></div>
+        <div><span>Result</span><pre>{JSON.stringify(call.result, null, 2)}</pre></div>
+      </div>
+    </details>
+  )
+}
+
+function App() {
+  const [status, setStatus] = useState<BenchStatus | null>(null)
+  const [telemetry, setTelemetry] = useState<Telemetry>({ calls: [], measurements: [], latest_screenshot: null })
+  const [messages, setMessages] = useState<ChatMessage[]>([initialMessage])
+  const [draft, setDraft] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [expandedImage, setExpandedImage] = useState(false)
+  const [lastScreenshot, setLastScreenshot] = useState<string | null>(null)
+  const instrument = useInstrumentSync()
+  const scopeState = instrument.state
+  const localPending = instrument.pending
+  const [debouncePending, setDebouncePending] = useState(false)
+  const [lastLocalCommand, setLastLocalCommand] = useState<LocalCommand | null>(null)
+  const endRef = useRef<HTMLDivElement>(null)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const controlTimerRef = useRef<number | null>(null)
+  const debouncedCommandRef = useRef<{ command: LocalCommand; update: (current: ScopeState) => ScopeState } | null>(null)
+
+  const mutateScope = (command: LocalCommand, update: (current: ScopeState) => ScopeState, continuous = false) => {
+    instrument.optimistic(update)
+    setLastLocalCommand(command)
+    const send = (queued: LocalCommand) => void instrument.execute(queued as ScopeCommand)
+    if (controlTimerRef.current != null) window.clearTimeout(controlTimerRef.current)
+    if (continuous) {
+      debouncedCommandRef.current = { command, update }
+      setDebouncePending(true)
+      controlTimerRef.current = window.setTimeout(() => {
+        const queued = debouncedCommandRef.current
+        debouncedCommandRef.current = null
+        setDebouncePending(false)
+        if (queued) send(queued.command)
+      }, 140)
+    } else {
+      debouncedCommandRef.current = null
+      setDebouncePending(false)
+      send(command)
+    }
+  }
+
+  const refreshTelemetry = useCallback(async () => {
+    try {
+      const response = await fetch('/api/telemetry')
+      if (response.ok) setTelemetry(await response.json())
+    } catch { /* The API may be starting; the header reflects its next successful poll. */ }
+  }, [])
+
+  useEffect(() => {
+    let active = true
+    const load = async () => {
+      try {
+        const response = await fetch('/api/status')
+        if (!response.ok) throw new Error('API offline')
+        const value = await response.json()
+        if (active) setStatus(value)
+      } catch {
+        if (active) setStatus(null)
+      }
+      await refreshTelemetry()
+    }
+    void load()
+    const interval = window.setInterval(() => { void load() }, 4000)
+    return () => { active = false; window.clearInterval(interval) }
+  }, [refreshTelemetry])
+
+  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }) }, [messages, busy])
+  useEffect(() => () => { if (controlTimerRef.current != null) window.clearTimeout(controlTimerRef.current) }, [])
+
+  const screenshot = lastScreenshot ?? telemetry.latest_screenshot?.url ?? null
+  const screenshotTime = telemetry.latest_screenshot?.path.split('_call_')[1]?.replace('.png', '')
+  const metrics = useMemo(() => [
+    { label: 'Frequency', quantity: 'frequency', icon: Activity },
+    { label: 'Peak to peak', quantity: 'vpp', icon: Zap },
+    { label: 'RMS voltage', quantity: 'vrms', icon: Radio },
+    { label: 'Mean voltage', quantity: 'mean', icon: Cpu },
+  ].map((item) => {
+    if (!Object.prototype.hasOwnProperty.call(instrument.measurements, item.quantity)) return { ...item, value: '—', unit: '' }
+    const value = instrument.measurements[item.quantity]
+    if (value == null) return { ...item, value: value === null ? 'No signal' : '—', unit: '' }
+    if (!Number.isFinite(value) || value >= 1e30) return { ...item, value: 'No signal', unit: '' }
+    const unit = item.quantity === 'frequency' ? 'Hz' : 'V'
+    return { ...item, value: value.toLocaleString(undefined, { maximumFractionDigits: item.quantity === 'frequency' ? 2 : 3 }), unit }
+  }), [instrument.measurements])
+
+  const sendMessage = async (value = draft) => {
+    const message = value.trim()
+    if (!message || busy) return
+    setDraft('')
+    if (textareaRef.current) textareaRef.current.style.height = 'auto'
+    setMessages((current) => [...current, { id: Date.now(), role: 'user', text: message }])
+    setBusy(true)
+    try {
+      const response = await fetch('/api/chat', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message }),
+      })
+      if (!response.ok) {
+        const errorBody = await response.json().catch(() => null) as { error?: { message?: string }; detail?: string } | null
+        throw new Error(errorBody?.error?.message ?? errorBody?.detail ?? `Request failed (${response.status})`)
+      }
+      const result = await response.json() as ChatResponse
+      setMessages((current) => [...current, {
+        id: Date.now() + 1, role: 'assistant', text: result.reply,
+        calls: result.tool_calls, citation: result.citation_check,
+      }])
+      if (result.latest_screenshot) setLastScreenshot(result.latest_screenshot)
+      void refreshTelemetry()
+    } catch (error) {
+      setMessages((current) => [...current, {
+        id: Date.now() + 1, role: 'assistant',
+        text: `Connection error: ${error instanceof Error ? error.message : 'Unable to reach BenchBridge API.'}`,
+      }])
+      instrument.showError(error instanceof Error ? error.message : 'Unable to reach BenchBridge API.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const resetChat = async () => {
+    try { await fetch('/api/reset', { method: 'POST' }) } catch { /* Reset locally even if the API is unavailable. */ }
+    setMessages([{ ...initialMessage, id: Date.now() }])
+    setLastScreenshot(null)
+  }
+
+  const onInput = (event: React.ChangeEvent<HTMLTextAreaElement>) => {
+    setDraft(event.target.value)
+    event.target.style.height = 'auto'
+    event.target.style.height = `${Math.min(event.target.scrollHeight, 140)}px`
+  }
+
+  return (
+    <main className="min-h-screen bg-[#090c11] text-slate-100">
+      <header className="topbar">
+        <div className="flex min-w-0 items-center gap-3">
+          <div className="brand-mark"><Activity size={19} strokeWidth={2.2} /></div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2"><h1 className="text-[15px] font-semibold tracking-tight">BenchBridge</h1><span className="brand-divider" /><span className="hidden text-[10px] font-medium uppercase tracking-[.18em] text-slate-500 sm:inline">Scope console</span></div>
+            <p className="mt-0.5 truncate text-[11px] text-slate-500">{displayInstrument(status?.identity)}</p>
+          </div>
+        </div>
+        <div className="flex items-center gap-2.5 sm:gap-3">
+          <div className="connection-pill">
+            <span className={`status-dot ${instrument.connection === 'Connected' ? 'bg-emerald-400 shadow-[0_0_9px_#34d399]' : instrument.connection === 'Offline' ? 'bg-rose-400' : 'bg-amber-400'}`} />
+            <span className="font-mono text-[10px] font-semibold tracking-[.12em]">{instrument.connection.toUpperCase()}</span>
+            <span className="hidden h-3 w-px bg-slate-700 sm:block" />
+            <span className="hidden max-w-[205px] truncate text-[10px] text-slate-400 sm:inline">{status ? displayInstrument(status.identity) : 'Instrument offline'}</span>
+          </div>
+          <div className="model-badge"><Bot size={13} /><span>{status?.model ?? '—'}</span></div>
+          <button className="reset-button" onClick={() => void resetChat()} title="Reset chat"><RotateCcw size={14} /><span className="hidden sm:inline">Reset chat</span></button>
+        </div>
+      </header>
+
+      <div className="workspace">
+        <ScopeControls state={scopeState} mutate={mutateScope} pending={localPending || debouncePending} />
+
+        <div className="instrument-main">
+          <ScopeDisplay state={scopeState} screenshot={screenshot} screenshotTime={screenshotTime} onExpand={() => setExpandedImage(true)}
+            waveform={instrument.waveform} pending={localPending} setScreenshot={setLastScreenshot} onError={instrument.showError} />
+          <section className="metrics-section portal-metrics">
+            <div className="section-title"><div><div className="eyebrow">Most recent values</div><h2>Measurements</h2></div><span className="mono-label">CH1</span></div>
+            <div className="metric-grid">
+              {metrics.map(({ label, value, unit, icon: Icon }) => <div className="metric-card" key={label}>
+                <div className="metric-label"><Icon size={13} /> {label}</div>
+                <div className="metric-value">{value}<span>{unit}</span></div>
+              </div>)}
+            </div>
+          </section>
+
+          <div className="local-command-status" aria-live="polite">
+            <span className={`status-dot ${localPending ? 'bg-amber-300' : 'bg-emerald-400'}`} />
+            <span>{localPending || debouncePending ? 'Instrument command pending' : 'Shadow state synchronized'}</span>
+            {lastLocalCommand && <code>{lastLocalCommand.method} {lastLocalCommand.path}</code>}
+          </div>
+
+          <details className="panel-shell audit-drawer">
+            <summary><div><div className="eyebrow">SQLite · latest activity</div><h2><TerminalSquare size={16} /> Audit log</h2></div><span className="record-count">{telemetry.calls.length.toString().padStart(2, '0')} EVENTS</span></summary>
+            <div className="audit-table-wrap">
+              <table className="audit-table">
+                <thead><tr><th>Call</th><th>Tool</th><th>Status</th><th className="text-right">Time</th></tr></thead>
+                <tbody>
+                  {telemetry.calls.slice(0, 12).map((call) => <tr key={call.call_id}>
+                    <td className="font-mono text-slate-500">#{call.call_id}</td>
+                    <td className="font-mono text-slate-300">{call.tool}</td>
+                    <td><span className={`table-status ${call.status}`}>{call.status}</span></td>
+                    <td className="text-right font-mono text-slate-500">{Number.isFinite(call.duration_ms) ? Number(call.duration_ms).toFixed(0) : '—'} ms</td>
+                  </tr>)}
+                  {telemetry.calls.length === 0 && <tr><td colSpan={4} className="empty-row">No tool calls recorded yet</td></tr>}
+                </tbody>
+              </table>
+            </div>
+            <div className="audit-footer"><span>Newest first</span><span>Last 20 calls retained</span></div>
+          </details>
+        </div>
+
+        <section className="chat-panel panel-shell">
+          <div className="panel-heading">
+            <div><div className="eyebrow">AI workspace</div><h2><MessageSquareText size={16} /> Bench chat</h2></div>
+            <div className="session-indicator"><span className="status-dot bg-cyan-400" /> SESSION ACTIVE</div>
+          </div>
+          <div className="chat-stream">
+            {messages.map((message) => (
+              <article className={`chat-message ${message.role}`} key={message.id}>
+                <div className="avatar">{message.role === 'assistant' ? <Bot size={15} /> : <span>YOU</span>}</div>
+                <div className="message-body">
+                  <div className="message-meta"><span>{message.role === 'assistant' ? 'BenchBridge agent' : 'You'}</span><span>{message.role === 'assistant' ? '·' : ''} {message.role === 'assistant' && formatTime(new Date(message.id).toISOString())}</span></div>
+                  {message.calls && message.calls.length > 0 && <div className="tool-stack">{message.calls.map((call, index) => <ToolPill key={`${call.call_id}-${index}`} call={call} />)}</div>}
+                  <div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm]}>{message.text}</ReactMarkdown></div>
+                  {message.citation && <div className={`citation-badge ${message.citation.passed ? 'pass' : 'fail'}`} title={message.citation.details}>
+                    {message.citation.passed ? <Check size={12} /> : <CircleHelp size={12} />}
+                    CITATION CHECK: {message.citation.passed ? 'PASS' : 'FAIL'}
+                  </div>}
+                </div>
+              </article>
+            ))}
+            {busy && <div className="thinking"><LoaderCircle size={15} className="animate-spin text-cyan-300" /><span>Agent is working with the scope…</span></div>}
+            <div ref={endRef} />
+          </div>
+          <div className="composer-area">
+            <div className="quick-actions">
+              {quickPrompts.map((prompt) => <button key={prompt} onClick={() => void sendMessage(prompt)} disabled={busy}>{prompt}<ArrowUpRight size={11} /></button>)}
+            </div>
+            <form className="composer" onSubmit={(event) => { event.preventDefault(); void sendMessage() }}>
+              <textarea ref={textareaRef} rows={1} placeholder="Ask the bench agent…" value={draft} onChange={onInput} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void sendMessage() } }} disabled={busy} />
+              <button type="submit" aria-label="Send message" disabled={busy || !draft.trim()}><Send size={15} /></button>
+            </form>
+            <p className="composer-hint"><ShieldCheck size={12} /> Requests are checked against configured bench safety limits <span>·</span> Enter to send</p>
+          </div>
+        </section>
+
+      </div>
+
+      {expandedImage && screenshot && <div className="image-overlay" onClick={() => setExpandedImage(false)} role="presentation">
+        <div className="image-modal" onClick={(event) => event.stopPropagation()}>
+          <div><div className="eyebrow">Captured evidence</div><h3>Oscilloscope display</h3></div>
+          <button onClick={() => setExpandedImage(false)} aria-label="Close expanded screenshot">×</button>
+          <img src={screenshot} alt="Expanded oscilloscope screenshot" />
+        </div>
+      </div>}
+      {instrument.toast && <div className="instrument-toast" role="alert"><span>{instrument.toast.message}</span><button onClick={instrument.clearToast} aria-label="Dismiss error">×</button></div>}
+    </main>
+  )
+}
+
+export default App

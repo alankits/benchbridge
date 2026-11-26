@@ -1,0 +1,341 @@
+"""Offline simulator with the same public API as the hardware scope driver."""
+
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+
+
+class SimScopeDriver:
+    """Simulate a DSOX1204G connected to a 1 kHz probe-comp signal."""
+
+    def __init__(self) -> None:
+        self.timebase_s = 0.0002
+        self.channels = {
+            channel: {"enabled": True, "scale_v": 1.0, "coupling": "DC", "offset_v": 0.0, "probe": 10.0}
+            for channel in range(1, 5)
+        }
+        self.trigger = {"mode": "EDGE", "channel": 1, "level_v": 1.25, "slope": "POS"}
+        self.wgen = {
+            "enabled": False,
+            "function": "SIN",
+            "freq_hz": 1000.0,
+            "vpp": 1.0,
+            "offset_v": 0.0,
+        }
+        self.acquisition = "RUN"
+        self.acquisition_type = "NORM"
+        self.horizontal_position_s = 0.0
+        self.trigger["sweep"] = "AUTO"
+        self.math = {"operation": "ADD", "enabled": False, "source1": 1, "source2": 2}
+        self.fft = {"enabled": False, "source": 1}
+        self.cursors = {"enabled": False, "mode": "OFF", "x1_s": None, "x2_s": None,
+                        "y1_v": None, "y2_v": None}
+        self.setup_slots: dict[int, dict[str, object]] = {}
+        self.display_clear_count = 0
+        self.force_trigger_count = 0
+
+    def __enter__(self) -> "SimScopeDriver":
+        return self
+
+    def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
+        self.close()
+
+    def identity(self) -> str:
+        return "KEYSIGHT TECHNOLOGIES,DSOX1204G,SIM0000001,SIM-1.0"
+
+    def drain_errors(self) -> list[str]:
+        return []
+
+    @staticmethod
+    def _validate_channel(channel: int) -> None:
+        if channel not in range(1, 5):
+            raise ValueError("channel must be between 1 and 4")
+
+    def waveform(self, channel: int, points: int = 1000) -> dict[str, int | list[float]]:
+        self._validate_channel(channel)
+        if points <= 0:
+            raise ValueError("points must be positive")
+        time_s = np.linspace(0.0, 10.0 * self.timebase_s, points, endpoint=False)
+        rng = np.random.default_rng()
+        if channel == 1:
+            if self.wgen["enabled"]:
+                frequency = float(self.wgen["freq_hz"])
+                vpp = float(self.wgen["vpp"])
+                offset = float(self.wgen["offset_v"])
+                function = str(self.wgen["function"])
+                phase = (time_s * frequency) % 1.0
+                if function == "SIN":
+                    signal = offset + 0.5 * vpp * np.sin(2 * np.pi * phase)
+                elif function == "SQU":
+                    signal = offset + np.where(phase < 0.5, 0.5 * vpp, -0.5 * vpp)
+                elif function == "RAMP":
+                    signal = offset + (phase - 0.5) * vpp
+                else:  # DC
+                    signal = np.full(points, offset)
+                noise = rng.normal(0.0, max(vpp * 0.005, 1e-6), points)
+            else:
+                signal = np.where((time_s % 0.001) < 0.0005, 2.5, 0.0)
+                noise = rng.normal(0.0, 0.0125, points)
+        else:
+            signal = np.zeros(points)
+            noise = rng.normal(0.0, 0.001, points)
+        voltage_v = signal + noise
+        return {
+            "channel": channel,
+            "points": int(points),
+            "time_s": time_s.astype(float).tolist(),
+            "voltage_v": voltage_v.astype(float).tolist(),
+        }
+
+    def measure(self, channel: int, quantity: str) -> dict[str, int | str | float]:
+        self._validate_channel(channel)
+        q = quantity.lower()
+        units = {"vpp": "V", "vrms": "V", "frequency": "Hz", "mean": "V", "phase": "deg"}
+        if q not in units:
+            raise ValueError(f"Unsupported quantity: {quantity}")
+
+        rng = np.random.default_rng()
+        if q == "phase":
+            value = float(rng.normal(0.0, 0.05))
+        elif channel != 1:
+            value = float(rng.normal(0.0, 0.0015))
+        else:
+            if self.wgen["enabled"]:
+                frequency = float(self.wgen["freq_hz"])
+                vpp = float(self.wgen["vpp"])
+                offset = float(self.wgen["offset_v"])
+                function = str(self.wgen["function"])
+                if function == "DC":
+                    nominal = {"frequency": 0.0, "vpp": 0.0, "vrms": abs(offset), "mean": offset}[q]
+                else:
+                    nominal_vrms = {
+                        "SIN": np.sqrt(offset**2 + vpp**2 / 8.0),
+                        "SQU": np.sqrt(offset**2 + vpp**2 / 4.0),
+                        "RAMP": np.sqrt(offset**2 + vpp**2 / 12.0),
+                    }[function]
+                    nominal = {
+                        "frequency": frequency,
+                        "vpp": vpp,
+                        "vrms": float(nominal_vrms),
+                        "mean": offset,
+                    }[q]
+                sigma = max(abs(nominal) * 0.005, vpp * 0.005, 1e-6)
+                value = float(rng.normal(nominal, sigma))
+            else:
+                nominal = {
+                    "frequency": 1000.0,
+                    "vpp": 2.5,
+                    "vrms": np.sqrt((2.5**2) / 2),
+                    "mean": 1.25,
+                }[q]
+                value = float(rng.normal(nominal, 2.0 if q == "frequency" else 0.0125))
+        return {"channel": channel, "quantity": q, "value": value, "unit": units[q]}
+
+    def screenshot(self, save_path: str = "data/screenshots/scope_sim.png") -> str:
+        waveform = self.waveform(1, points=1000)
+        path = Path(save_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fig, ax = plt.subplots(figsize=(10, 5), dpi=120, facecolor="#101820")
+        ax.set_facecolor("#101820")
+        ax.plot(waveform["time_s"], waveform["voltage_v"], color="#53e0c1", linewidth=1.25)
+        if self.wgen["enabled"]:
+            title = f"CH1 · Gen Out · {self.wgen['freq_hz']:g} Hz"
+        else:
+            title = "CH1 · Probe Comp · 1 kHz"
+        ax.set_title(title, color="#f2f6f8")
+        ax.set_xlabel("Time (s)", color="#c6d2d8")
+        ax.set_ylabel("Voltage (V)", color="#c6d2d8")
+        ax.tick_params(colors="#c6d2d8")
+        ax.grid(True, color="#52616b", alpha=0.55, linestyle="--")
+        for spine in ax.spines.values():
+            spine.set_color("#71838c")
+        fig.tight_layout()
+        fig.savefig(path, format="png", facecolor=fig.get_facecolor())
+        plt.close(fig)
+        return str(path)
+
+    def autoscale(self) -> dict[str, int | float]:
+        frequency = float(self.wgen["freq_hz"]) if self.wgen["enabled"] else 1000.0
+        amplitude = float(self.wgen["vpp"]) if self.wgen["enabled"] else 2.5
+        self.timebase_s = 2.0 / frequency / 10.0 if frequency > 0 else 0.0002
+        self.channels[1]["scale_v"] = max(amplitude / 6.0, 0.001)
+        return {"channel": 1, "scale_v": self.channels[1]["scale_v"], "timebase_s": self.timebase_s}
+
+    def set_timebase(self, scale_s: float) -> dict[str, float]:
+        self.timebase_s = float(scale_s)
+        return {"timebase_s": self.timebase_s}
+
+    def set_channel(
+        self,
+        channel: int,
+        scale_v: float | None = None,
+        coupling: str | None = None,
+        enabled: bool | None = None,
+        offset_v: float | None = None,
+        probe: float | None = None,
+    ) -> dict[str, int | float | str | bool]:
+        self._validate_channel(channel)
+        config = self.channels[channel]
+        if scale_v is not None:
+            config["scale_v"] = float(scale_v)
+        if coupling is not None:
+            config["coupling"] = coupling.upper()
+        if enabled is not None:
+            config["enabled"] = enabled
+        if offset_v is not None:
+            config["offset_v"] = float(offset_v)
+        if probe is not None:
+            config["probe"] = float(probe)
+        return {"channel": channel, **config}
+
+    def acquire(self, mode: str) -> dict[str, str]:
+        normalized = mode.upper()
+        if normalized not in {"RUN", "STOP", "SINGLE"}:
+            raise ValueError(f"Unsupported acquisition mode: {mode}")
+        self.acquisition = normalized
+        return {"acquisition": normalized}
+
+    def default_setup(self) -> dict[str, object]:
+        slots = self.setup_slots
+        clear_count = self.display_clear_count
+        force_count = self.force_trigger_count
+        self.__init__()
+        self.setup_slots = slots
+        self.display_clear_count = clear_count
+        self.force_trigger_count = force_count
+        return self.read_state()
+
+    def clear_display(self) -> dict[str, bool]:
+        self.display_clear_count += 1
+        return {"cleared": True, "clear_count": self.display_clear_count}
+
+    def set_horizontal_position(self, position_s: float) -> dict[str, float]:
+        self.horizontal_position_s = float(position_s)
+        return {"position_s": self.horizontal_position_s}
+
+    def set_acquisition_type(self, mode: str) -> dict[str, str]:
+        normalized = mode.upper()
+        if normalized not in {"NORM", "PEAK", "AVER", "HRES"}:
+            raise ValueError("Acquisition type must be NORM, PEAK, AVER, or HRES")
+        self.acquisition_type = normalized
+        return {"type": normalized}
+
+    def set_trigger_sweep(self, mode: str) -> dict[str, str]:
+        normalized = mode.upper()
+        if normalized not in {"AUTO", "NORM"}:
+            raise ValueError("Trigger sweep must be AUTO or NORM")
+        self.trigger["sweep"] = normalized
+        return {"sweep": normalized}
+
+    def force_trigger(self) -> dict[str, bool]:
+        self.force_trigger_count += 1
+        return {"forced": True, "force_count": self.force_trigger_count}
+
+    def configure_math(
+        self, operation: str, enabled: bool = True, source1: int = 1, source2: int = 2,
+    ) -> dict[str, object]:
+        normalized = operation.upper()
+        if normalized not in {"ADD", "SUBT", "MULT"}:
+            raise ValueError("Math operation must be ADD, SUBT, or MULT")
+        if source1 not in range(1, 5) or source2 not in range(1, 5):
+            raise ValueError("Math source channels must be between 1 and 4")
+        self.math = {"operation": normalized, "enabled": enabled, "source1": source1, "source2": source2}
+        self.fft["enabled"] = False
+        return self.math.copy()
+
+    def configure_fft(self, enabled: bool, source: int = 1) -> dict[str, object]:
+        if source not in range(1, 5):
+            raise ValueError("FFT source channel must be between 1 and 4")
+        self.fft = {"enabled": enabled, "source": source}
+        return self.fft.copy()
+
+    def configure_cursors(
+        self, enabled: bool, x1_s: float | None = None, x2_s: float | None = None,
+        y1_v: float | None = None, y2_v: float | None = None,
+    ) -> dict[str, object]:
+        if enabled:
+            for key, value in (("x1_s", x1_s), ("x2_s", x2_s), ("y1_v", y1_v), ("y2_v", y2_v)):
+                if value is not None:
+                    self.cursors[key] = float(value)
+            self.cursors.update({"enabled": True, "mode": "MAN"})
+        else:
+            self.cursors.update({"enabled": False, "mode": "OFF"})
+        return self.cursors.copy()
+
+    def setup_slot(self, action: str, slot: int) -> dict[str, object]:
+        if slot not in range(10):
+            raise ValueError("Setup slot must be between 0 and 9")
+        normalized = action.lower()
+        if normalized == "save":
+            self.setup_slots[slot] = self.read_state()
+            return {"action": normalized, "slot": slot, "slots": sorted(self.setup_slots)}
+        if normalized == "recall":
+            if slot not in self.setup_slots:
+                raise ValueError(f"Setup slot {slot} is empty")
+            self._restore_state(self.setup_slots[slot])
+            return {"action": normalized, "slot": slot, "slots": sorted(self.setup_slots), "state": self.read_state()}
+        raise ValueError("Setup action must be save or recall")
+
+    def _restore_state(self, state: dict[str, object]) -> None:
+        self.channels = {int(ch): dict(config) for ch, config in state["channels"].items()}
+        self.timebase_s = float(state["timebase_s"])
+        self.horizontal_position_s = float(state["horizontal_position_s"])
+        self.trigger = dict(state["trigger"])
+        self.acquisition_type = str(state["acquisition"])
+        self.acquisition = str(state["acquisition_state"])
+        self.math = dict(state["math"])
+        self.fft = dict(state["fft"])
+        self.cursors = dict(state["cursors"])
+        self.wgen = dict(state["wgen"])
+
+    def read_state(self) -> dict[str, object]:
+        return {
+            "channels": {key: value.copy() for key, value in self.channels.items()},
+            "display_clear_count": self.display_clear_count,
+            "setup_slots": sorted(self.setup_slots),
+            "timebase_s": self.timebase_s,
+            "horizontal_position_s": self.horizontal_position_s,
+            "trigger": {**self.trigger, "force_count": self.force_trigger_count},
+            "acquisition": self.acquisition_type,
+            "acquisition_state": self.acquisition,
+            "math": self.math.copy(),
+            "fft": self.fft.copy(),
+            "cursors": self.cursors.copy(),
+            "wgen": self.wgen.copy(),
+        }
+
+    def set_trigger(
+        self, channel: int, level_v: float, slope: str = "POS", sweep: str | None = None,
+    ) -> dict[str, int | float | str]:
+        self._validate_channel(channel)
+        trigger_sweep = sweep.upper() if sweep is not None else self.trigger.get("sweep", "AUTO")
+        self.trigger = {"mode": "EDGE", "channel": channel, "level_v": float(level_v),
+                        "slope": slope.upper(), "sweep": trigger_sweep}
+        return self.trigger.copy()
+
+    def configure_wgen(
+        self,
+        enabled: bool,
+        function: str = "SIN",
+        freq_hz: float = 1000.0,
+        vpp: float = 1.0,
+        offset_v: float = 0.0,
+    ) -> dict[str, bool | float | str]:
+        self.wgen = {
+            "enabled": enabled,
+            "function": function.upper(),
+            "freq_hz": float(freq_hz),
+            "vpp": float(vpp),
+            "offset_v": float(offset_v),
+        }
+        return self.wgen.copy()
+
+    def safe_shutdown(self) -> None:
+        self.wgen["enabled"] = False
+
+    def close(self) -> None:
+        self.safe_shutdown()

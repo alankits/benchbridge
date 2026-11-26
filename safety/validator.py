@@ -1,0 +1,313 @@
+"""Read-only, configuration-driven validation for scope tool arguments."""
+
+from pathlib import Path
+from copy import deepcopy
+import math
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+
+class SafetyRefusalError(Exception):
+    """Raised when a requested tool argument exceeds the configured limits."""
+
+
+class MeasureArguments(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    channel: int
+    quantity: str
+
+
+class WaveformArguments(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    channel: int
+    points: int
+
+
+class TimebaseArguments(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    scale_s: float
+
+
+class ChannelConfigArguments(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    channel: int
+    scale_v: float | None
+    coupling: str | None
+    enabled: bool | None
+    offset_v: float | None = None
+    probe: float | None = None
+
+
+class TriggerArguments(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    channel: int
+    level_v: float
+    slope: str
+    sweep: str | None = None
+
+
+class WaveGeneratorArguments(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    enabled: bool
+    function: str
+    freq_hz: float
+    vpp: float
+    offset_v: float
+
+
+class HorizontalPositionArguments(BaseModel):
+    model_config = ConfigDict(strict=True)
+    position_s: float
+
+
+class MathArguments(BaseModel):
+    model_config = ConfigDict(strict=True)
+    operation: str
+    enabled: bool
+    source1: int
+    source2: int
+
+
+class FftArguments(BaseModel):
+    model_config = ConfigDict(strict=True)
+    enabled: bool
+    source: int
+
+
+class CursorArguments(BaseModel):
+    model_config = ConfigDict(strict=True)
+    enabled: bool
+    x1_s: float | None = None
+    x2_s: float | None = None
+    y1_v: float | None = None
+    y2_v: float | None = None
+
+
+class SetupSlotArguments(BaseModel):
+    model_config = ConfigDict(strict=True)
+    action: str
+    slot: int
+
+
+class ModeArguments(BaseModel):
+    model_config = ConfigDict(strict=True)
+    mode: str
+
+
+class SafetyValidator:
+    """Validate scope calls against the limits file without modifying it."""
+
+    def __init__(self, limits_path: str | Path | None = None) -> None:
+        self._limits_path = Path(limits_path) if limits_path else Path(__file__).with_name("limits.yaml")
+        with self._limits_path.open("r", encoding="utf-8") as stream:
+            loaded: Any = yaml.safe_load(stream)
+        if not isinstance(loaded, dict) or not isinstance(loaded.get("scope"), dict):
+            raise ValueError(f"Invalid scope limits configuration: {self._limits_path}")
+        self._limits: dict[str, Any] = loaded
+
+    def get_limits(self) -> dict[str, Any]:
+        """Return a copy so callers cannot mutate the loaded configuration."""
+        return deepcopy(self._limits)
+
+    def _validate_channel(self, channel: int) -> None:
+        allowed = self._limits["scope"]["valid_channels"]
+        if channel not in allowed:
+            raise SafetyRefusalError(f"Requested channel={channel}; allowed channels from limits.yaml: {allowed}")
+
+    def validate_measure(self, channel: int, quantity: str) -> None:
+        try:
+            args = MeasureArguments(channel=channel, quantity=quantity)
+        except ValidationError as exc:
+            raise SafetyRefusalError(f"Invalid measure arguments channel={channel!r}, quantity={quantity!r}: {exc}") from exc
+        self._validate_channel(args.channel)
+        allowed = self._limits["scope"]["allowed_quantities"]
+        if args.quantity not in allowed:
+            raise SafetyRefusalError(
+                f"Requested quantity={args.quantity!r}; allowed quantities from limits.yaml: {allowed}"
+            )
+
+    def validate_waveform(self, channel: int, points: int) -> None:
+        try:
+            args = WaveformArguments(channel=channel, points=points)
+        except ValidationError as exc:
+            raise SafetyRefusalError(f"Invalid waveform arguments channel={channel!r}, points={points!r}: {exc}") from exc
+        self._validate_channel(args.channel)
+        scope_limits = self._limits["scope"]
+        minimum = scope_limits["min_waveform_points"]
+        maximum = scope_limits["max_waveform_points"]
+        if args.points < minimum or args.points > maximum:
+            raise SafetyRefusalError(
+                f"Requested points={args.points}; allowed waveform points from limits.yaml: {minimum} to {maximum}"
+            )
+
+    @staticmethod
+    def _model(model_type: type[BaseModel], values: dict[str, Any], description: str) -> BaseModel:
+        try:
+            return model_type(**values)
+        except ValidationError as exc:
+            requested = ", ".join(f"{key}={value!r}" for key, value in values.items())
+            raise SafetyRefusalError(f"Invalid {description} request ({requested}): {exc}") from exc
+
+    @staticmethod
+    def _range(name: str, value: float, minimum: float, maximum: float, units: str = "") -> None:
+        if not math.isfinite(value) or value < minimum or value > maximum:
+            suffix = f" {units}" if units else ""
+            raise SafetyRefusalError(
+                f"Requested {name}={value}; allowed range from limits.yaml is {minimum} to {maximum}{suffix}"
+            )
+
+    def validate_autoscale(self) -> None:
+        """Preflight an argument-free autoscale against the configured scale policy."""
+        scope = self._limits["scope"]
+        if scope["min_timebase_s"] <= 0 or scope["max_timebase_s"] < scope["min_timebase_s"]:
+            raise SafetyRefusalError("Autoscale refused: invalid timebase bounds in limits.yaml")
+        if scope["min_vdiv"] <= 0 or scope["max_vdiv"] < scope["min_vdiv"]:
+            raise SafetyRefusalError("Autoscale refused: invalid vertical scale bounds in limits.yaml")
+
+    def validate_timebase(self, scale_s: float) -> None:
+        args = self._model(TimebaseArguments, {"scale_s": scale_s}, "timebase")
+        value = args.scale_s
+        scope = self._limits["scope"]
+        self._range("scale_s", value, scope["min_timebase_s"], scope["max_timebase_s"], "s/div")
+
+    def validate_channel_config(
+        self,
+        channel: int,
+        scale_v: float | None,
+        coupling: str | None,
+        enabled: bool | None,
+        offset_v: float | None = None,
+        probe: float | None = None,
+    ) -> None:
+        args = self._model(ChannelConfigArguments, {
+            "channel": channel, "scale_v": scale_v, "coupling": coupling, "enabled": enabled,
+            "offset_v": offset_v, "probe": probe,
+        }, "channel configuration")
+        self._validate_channel(args.channel)
+        scope = self._limits["scope"]
+        if args.scale_v is not None:
+            self._range("scale_v", args.scale_v, scope["min_vdiv"], scope["max_vdiv"], "V/div")
+        if args.coupling is not None:
+            allowed = scope["allowed_couplings"]
+            if args.coupling.upper() not in allowed:
+                raise SafetyRefusalError(
+                    f"Requested coupling={args.coupling!r}; allowed couplings from limits.yaml: {allowed}"
+                )
+        if args.offset_v is not None:
+            self._range("offset_v", args.offset_v, scope["min_offset_v"], scope["max_offset_v"], "V")
+        if args.probe is not None and args.probe not in scope["allowed_probe_attenuations"]:
+            raise SafetyRefusalError(
+                f"Requested probe attenuation={args.probe}; allowed values from limits.yaml: {scope['allowed_probe_attenuations']}"
+            )
+
+    def validate_trigger(self, channel: int, level_v: float, slope: str, sweep: str | None = None) -> None:
+        args = self._model(TriggerArguments, {
+            "channel": channel, "level_v": level_v, "slope": slope, "sweep": sweep,
+        }, "trigger")
+        self._validate_channel(args.channel)
+        scope = self._limits["scope"]
+        self._range("level_v", args.level_v, scope["min_trigger_level_v"], scope["max_trigger_level_v"], "V")
+        allowed = scope["allowed_trigger_slopes"]
+        if args.slope.upper() not in allowed:
+            raise SafetyRefusalError(
+                f"Requested slope={args.slope!r}; allowed trigger slopes from limits.yaml: {allowed}"
+            )
+        if args.sweep is not None and args.sweep.upper() not in scope["allowed_trigger_sweeps"]:
+            raise SafetyRefusalError(
+                f"Requested trigger sweep={args.sweep!r}; allowed values from limits.yaml: {scope['allowed_trigger_sweeps']}"
+            )
+
+    def validate_wgen(
+        self,
+        enabled: bool,
+        function: str,
+        freq_hz: float,
+        vpp: float,
+        offset_v: float,
+    ) -> None:
+        args = self._model(WaveGeneratorArguments, {
+            "enabled": enabled, "function": function, "freq_hz": freq_hz,
+            "vpp": vpp, "offset_v": offset_v,
+        }, "wave generator")
+        limits = self._limits["scope"]["wgen"]
+        allowed = limits["allowed_functions"]
+        if args.function.upper() not in allowed:
+            raise SafetyRefusalError(
+                f"Requested function={args.function!r}; allowed functions from limits.yaml: {allowed}"
+            )
+        self._range("freq_hz", args.freq_hz, limits["min_freq_hz"], limits["max_freq_hz"], "Hz")
+        self._range("vpp", args.vpp, limits["min_vpp"], limits["max_vpp"], "Vpp")
+        self._range("offset_v", args.offset_v, limits["min_offset_v"], limits["max_offset_v"], "V")
+
+    def validate_default_setup(self) -> None:
+        return None
+
+    def validate_clear_display(self) -> None:
+        return None
+
+    def validate_horizontal_position(self, position_s: float) -> None:
+        args = self._model(HorizontalPositionArguments, {"position_s": position_s}, "horizontal position")
+        scope = self._limits["scope"]
+        self._range("position_s", args.position_s, scope["min_horizontal_position_s"],
+                    scope["max_horizontal_position_s"], "s")
+
+    def validate_acquisition_type(self, mode: str) -> None:
+        args = self._model(ModeArguments, {"mode": mode}, "acquisition type")
+        allowed = self._limits["scope"]["allowed_acquisition_types"]
+        if args.mode.upper() not in allowed:
+            raise SafetyRefusalError(f"Requested acquisition type={mode!r}; allowed values from limits.yaml: {allowed}")
+
+    def validate_trigger_sweep(self, mode: str) -> None:
+        args = self._model(ModeArguments, {"mode": mode}, "trigger sweep")
+        allowed = self._limits["scope"]["allowed_trigger_sweeps"]
+        if args.mode.upper() not in allowed:
+            raise SafetyRefusalError(f"Requested trigger sweep={mode!r}; allowed values from limits.yaml: {allowed}")
+
+    def validate_force_trigger(self) -> None:
+        return None
+
+    def validate_math(self, operation: str, enabled: bool, source1: int, source2: int) -> None:
+        args = self._model(MathArguments, {"operation": operation, "enabled": enabled,
+                                           "source1": source1, "source2": source2}, "math")
+        allowed = self._limits["scope"]["allowed_math_operations"]
+        if args.operation.upper() not in allowed:
+            raise SafetyRefusalError(f"Requested math operation={operation!r}; allowed operations from limits.yaml: {allowed}")
+        self._validate_channel(args.source1)
+        self._validate_channel(args.source2)
+
+    def validate_fft(self, enabled: bool, source: int) -> None:
+        args = self._model(FftArguments, {"enabled": enabled, "source": source}, "FFT")
+        self._validate_channel(args.source)
+
+    def validate_cursors(
+        self, enabled: bool, x1_s: float | None, x2_s: float | None,
+        y1_v: float | None, y2_v: float | None,
+    ) -> None:
+        args = self._model(CursorArguments, {"enabled": enabled, "x1_s": x1_s,
+                                            "x2_s": x2_s, "y1_v": y1_v, "y2_v": y2_v}, "cursor")
+        scope = self._limits["scope"]
+        for name, value in (("x1_s", args.x1_s), ("x2_s", args.x2_s)):
+            if value is not None:
+                self._range(name, value, scope["min_cursor_x"], scope["max_cursor_x"], "s or Hz")
+        for name, value in (("y1_v", args.y1_v), ("y2_v", args.y2_v)):
+            if value is not None:
+                self._range(name, value, scope["min_cursor_y"], scope["max_cursor_y"], "V")
+
+    def validate_setup_slot(self, action: str, slot: int) -> None:
+        args = self._model(SetupSlotArguments, {"action": action, "slot": slot}, "setup slot")
+        scope = self._limits["scope"]
+        if args.action.lower() not in {"save", "recall"}:
+            raise SafetyRefusalError("Setup action must be save or recall")
+        if not scope["setup_slot_min"] <= args.slot <= scope["setup_slot_max"]:
+            raise SafetyRefusalError(
+                f"Requested setup slot={args.slot}; allowed slots from limits.yaml are "
+                f"{scope['setup_slot_min']} to {scope['setup_slot_max']}"
+            )

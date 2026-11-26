@@ -1,0 +1,11 @@
+fastapi==0.165.0
+uvicorn[standard]==0.54.0
+pydantic==2.14.4
+PyVISA==1.16.2
+PyVISA-py==0.8.1
+numpy==2.5.5
+matplotlib==3.11.2
+PyYAML==6.0.4
+mcp==2.3.0
+openai==3.59.0
+pytest==9.2.0

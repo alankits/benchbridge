@@ -1,0 +1,8 @@
+instruments:
+  oscilloscope:
+    model: Keysight DSOX1204G
+    serial: CN61037232
+    mac: 80-09-02-0C-16-8C
+    ip: 192.168.50.21
+    visa_resource: TCPIP::192.168.50.21::INSTR
+    firmware: "02.11.2020062221"

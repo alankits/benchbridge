@@ -1,0 +1,41 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Python environments, bytecode, and tooling
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.coverage
+htmlcov/
+
+# Frontend dependencies and build output
+web/frontend/node_modules/
+web/frontend/dist/
+node_modules/
+npm-debug.log*
+
+# Logs and generated runtime data
+*.log
+*.log.*
+*.db
+*.sqlite
+*.sqlite3
+data/screenshots/
+data/logs/
+
+# Operating system and editor files
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
