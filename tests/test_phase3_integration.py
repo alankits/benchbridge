@@ -22,7 +22,9 @@ def test_scope_api_routes_audit_and_broadcast(monkeypatch, tmp_path):
                 return SimpleNamespace(structuredContent={"status": "ok", "call_id": 51, "channel": args["channel"],
                     "points": 2, "min_v": -1.0, "max_v": 1.0, "time_s": [0.0, 0.001], "voltage_v": [-1.0, 1.0]})
             elif name == "scope_screenshot":
-                return SimpleNamespace(structuredContent={"status": "ok", "call_id": 51, "path": str(tmp_path / "capture.png")})
+                capture_path = tmp_path / "capture.png"
+                capture_path.write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+                return SimpleNamespace(structuredContent={"status": "ok", "call_id": 51, "path": str(capture_path)})
             else:
                 data = args
             return SimpleNamespace(structuredContent={"status": "ok", "call_id": 51, "data": data})
@@ -47,6 +49,10 @@ def test_scope_api_routes_audit_and_broadcast(monkeypatch, tmp_path):
             assert waveform["data"]["voltage_v"] == [-1.0, 1.0]
             screenshot = await api.scope_screenshot()
             assert screenshot["data"]["url"] == "/screenshots/capture.png"
+            live_screen = await api.scope_live_screen()
+            assert live_screen.media_type == "image/png"
+            assert live_screen.headers["cache-control"] == "no-store"
+            assert live_screen.body.startswith(b"\x89PNG\r\n\x1a\n")
             await asyncio.sleep(0)
             assert any(item["type"] == "state_patch" and item["state"]["channels"][1]["scale_v"] == 0.5 for item in listener.messages)
         finally:

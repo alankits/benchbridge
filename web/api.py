@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import AsyncExitStack, asynccontextmanager
 import asyncio
+from contextvars import ContextVar
 import json
 import logging
 import os
@@ -15,11 +16,12 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, RateLimitError
 from pydantic import BaseModel, Field
 from drivers.broker import InstrumentBroker
+from drivers.factory import device_resource, load_inventory
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from agent.config import load_project_env
@@ -32,7 +34,7 @@ from agent.run_agent import (
     MAX_TOOL_CALLS,
     SYSTEM_PROMPT,
     compact_tool_payload,
-    ensure_all_call_ids_cited,
+    create_chat_completion_with_retry,
     llm_request_options,
     _safe_read_batch,
     normalize_report_citations,
@@ -123,6 +125,26 @@ class SetupSlotRequest(BaseModel):
     slot: int
 
 
+class NoteRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class PsuConfigureRequest(BaseModel):
+    voltage_v: float
+    current_limit_a: float
+
+
+class PsuOutputRequest(BaseModel):
+    enabled: bool
+
+
+class DmmConfigureRequest(BaseModel):
+    function: str
+
+
+_request_source: ContextVar[str] = ContextVar("benchbridge_request_source", default="api")
+
+
 class Runtime:
     def __init__(self) -> None:
         self.session: ClientSession | None = None
@@ -135,15 +157,29 @@ class Runtime:
         self.executed_call_ids: set[int] = set()
         self.stack: AsyncExitStack | None = None
         self.chat_lock = asyncio.Lock()
-        self.broker = InstrumentBroker(os.environ.get("VISA_RESOURCE", "TCPIP::192.168.50.21::INSTR"))
+        self.inventory = load_inventory()
+        primary_id = self.inventory["primary_device_id"]
+        primary = next(item for item in self.inventory["devices"] if item["device_id"] == primary_id)
+        self.broker = InstrumentBroker(
+            device_resource(primary),
+            devices=self.inventory["devices"],
+            primary_device_id=primary_id,
+            backend=BACKEND,
+        )
         self.websocket_clients: set[WebSocket] = set()
 
     async def scope_tool(
         self, name: str, arguments: dict[str, Any], source: str = "llm"
     ) -> dict[str, Any]:
+        if source == "api":
+            source = _request_source.get()
         if self.session is None:
             raise HTTPException(status_code=503, detail="Bench service is not connected")
-        async with self.broker.lock:
+        device_id = str(arguments.get("device_id", self.broker.primary_device_id))
+        if name == "bench_devices":
+            device_id = self.broker.primary_device_id
+        device = self.broker.for_device(device_id)
+        async with device.lock:
             result = _tool_result_payload(await self.session.call_tool(name, arguments))
             if not isinstance(result, dict):
                 raise HTTPException(status_code=502, detail="Invalid instrument response")
@@ -162,7 +198,26 @@ class Runtime:
     def _apply_scope_state(self, name: str, args: dict[str, Any], result: dict[str, Any]) -> None:
         data = result.get("data", result)
         state = self.broker.state
-        if name == "scope_default_setup":
+        if name in {"psu_configure", "psu_output", "psu_measure", "dmm_configure", "dmm_read"}:
+            device = self.broker.for_device(str(args["device_id"]))
+            allowed_state = ({"voltage_v", "current_limit_a", "output_enabled", "measured_voltage_v", "measured_current_a"}
+                             if name.startswith("psu_") else {"function", "value", "unit"})
+            device.state.update({key: value for key, value in data.items() if key in allowed_state})
+            device.connected = True
+            device.error = None
+            if result.get("identity"):
+                device.identity = str(result["identity"])
+            asyncio.create_task(self.broadcast_state())
+            return
+        if name == "bench_devices":
+            return
+        if name == "bench_status":
+            self.status = result
+            if isinstance(data.get("state"), dict):
+                state.clear()
+                state.update(data["state"])
+                state["channels"] = {int(key): value for key, value in state["channels"].items()}
+        elif name == "scope_default_setup":
             state.clear()
             state.update(data["state"])
             state["channels"] = {int(key): value for key, value in state["channels"].items()}
@@ -198,11 +253,12 @@ class Runtime:
                 state["channels"] = {int(key): value for key, value in state["channels"].items()}
             state["setup_slots"] = data["slots"]
         self.broker.connected = True
-        if name.startswith("scope_") and name not in {"scope_measure", "scope_waveform", "scope_screenshot"}:
+        if (name.startswith("scope_") and name not in {"scope_measure", "scope_waveform", "scope_screenshot"}) or name == "bench_status":
             asyncio.create_task(self.broadcast_state())
 
     async def broadcast_state(self) -> None:
-        message = {"type": "state_patch", "state": self.broker.snapshot()}
+        message = {"type": "state_patch", "state": self.broker.snapshot(),
+                   "devices": self.broker.snapshot_devices()}
         stale = set()
         for client in self.websocket_clients:
             try: await client.send_json(message)
@@ -235,7 +291,7 @@ class Runtime:
             if names != EXPECTED_TOOLS:
                 raise RuntimeError(f"Unexpected MCP tools from server: {sorted(names)}")
             self.tools = [mcp_tool_to_openai(tool) for tool in discovered]
-            self.client = AsyncOpenAI(base_url=BASE_URL, api_key=API_KEY)
+            self.client = AsyncOpenAI(base_url=BASE_URL, api_key=API_KEY, max_retries=0)
             status_payload = _tool_result_payload(await self.session.call_tool("bench_status", {}))
             if not isinstance(status_payload, dict) or status_payload.get("status") != "ok":
                 raise RuntimeError(f"Could not read bench status: {status_payload}")
@@ -278,14 +334,22 @@ class Runtime:
             final_reply = ""
 
             while True:
-                completion = await self.client.chat.completions.create(
-                    model=MODEL,
-                    messages=self.history,
-                    tools=self.tools,
-                    tool_choice="auto",
-                    parallel_tool_calls=True,
-                    **llm_request_options(BASE_URL),
-                )
+                try:
+                    completion = await create_chat_completion_with_retry(
+                        self.client,
+                        model=MODEL,
+                        messages=self.history,
+                        tools=self.tools,
+                        tool_choice="auto",
+                        parallel_tool_calls=True,
+                        **llm_request_options(BASE_URL),
+                    )
+                except RateLimitError:
+                    self.history.append({
+                        "role": "assistant",
+                        "content": "The configured model provider is rate limiting requests; retry the chat shortly.",
+                    })
+                    raise
                 message = completion.choices[0].message
                 if not message.tool_calls:
                     final_reply = normalize_report_citations(message.content or "The model returned an empty response.")
@@ -303,7 +367,9 @@ class Runtime:
                     name = tool_call.function.name
                     try:
                         args = json.loads(tool_call.function.arguments or "{}")
-                        payload = await self.scope_tool(name, args) if name.startswith("scope_") else _tool_result_payload(await self.session.call_tool(name, args))
+                        if name not in EXPECTED_TOOLS:
+                            raise ValueError(f"Unknown instrument tool: {name}")
+                        payload = await self.scope_tool(name, args, "llm")
                     except Exception as exc:
                         args = {}
                         payload = {"status": "error", "reason": str(exc)}
@@ -366,7 +432,16 @@ class Runtime:
                     self.history.append({"role": "assistant", "content": final_reply})
                     break
 
-            final_reply = ensure_all_call_ids_cited(final_reply, valid_ids)
+            final_reply = normalize_report_citations(final_reply).rstrip()
+            cited_ids_for_turn = {
+                int(value) for value in re.findall(r"\[call_id:\s*(\d+)\]", final_reply)
+            }
+            missing_ids = sorted(valid_ids - cited_ids_for_turn)
+            if missing_ids:
+                footer = "Executed calls: " + " ".join(
+                    f"[call_id: {call_id}]" for call_id in missing_ids
+                )
+                final_reply = f"{final_reply}\n\n{footer}" if final_reply else footer
             if self.history and self.history[-1].get("role") == "assistant":
                 self.history[-1]["content"] = final_reply
             citation_scope = set(valid_ids)
@@ -419,6 +494,20 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="BenchBridge Console API", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def capture_audit_source(request, call_next):
+    source = request.headers.get("X-BenchBridge-Source", "api").strip().lower()
+    if source not in {"api", "llm", "mcp", "system", "opencode"}:
+        source = "api"
+    token = _request_source.set(source)
+    try:
+        return await call_next(request)
+    finally:
+        _request_source.reset(token)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -442,9 +531,53 @@ async def get_status() -> dict[str, Any]:
     }
 
 
+@app.get("/api/v1/devices")
+async def get_devices() -> dict[str, Any]:
+    if _request_source.get() == "opencode":
+        result = await runtime.scope_tool("bench_devices", {}, "api")
+        result["devices"] = runtime.broker.snapshot_devices()
+        return result
+    return {"devices": runtime.broker.snapshot_devices()}
+
+
 @app.get("/api/v1/scope/state")
 async def scope_state() -> dict[str, Any]:
     return runtime.broker.snapshot()
+
+
+@app.get("/api/v1/scope/bench-status")
+async def scope_bench_status() -> dict[str, Any]:
+    return await runtime.scope_tool("bench_status", {}, "api")
+
+
+@app.post("/api/v1/scope/note")
+async def scope_note(request: NoteRequest) -> dict[str, Any]:
+    return await runtime.scope_tool("log_note", request.model_dump(), "api")
+
+
+@app.post("/api/v1/psu/{device_id}/configure")
+async def psu_configure(device_id: str, request: PsuConfigureRequest) -> dict[str, Any]:
+    return await runtime.scope_tool("psu_configure", {"device_id": device_id, **request.model_dump()}, "api")
+
+
+@app.post("/api/v1/psu/{device_id}/output")
+async def psu_output(device_id: str, request: PsuOutputRequest) -> dict[str, Any]:
+    return await runtime.scope_tool("psu_output", {"device_id": device_id, **request.model_dump()}, "api")
+
+
+@app.get("/api/v1/psu/{device_id}/measure")
+async def psu_measure(device_id: str) -> dict[str, Any]:
+    return await runtime.scope_tool("psu_measure", {"device_id": device_id}, "api")
+
+
+@app.post("/api/v1/dmm/{device_id}/configure")
+async def dmm_configure(device_id: str, request: DmmConfigureRequest) -> dict[str, Any]:
+    return await runtime.scope_tool("dmm_configure", {"device_id": device_id, **request.model_dump()}, "api")
+
+
+@app.get("/api/v1/dmm/{device_id}/read")
+async def dmm_read(device_id: str) -> dict[str, Any]:
+    return await runtime.scope_tool("dmm_read", {"device_id": device_id}, "api")
 
 
 @app.post("/api/v1/scope/channel")
@@ -564,6 +697,23 @@ async def scope_screenshot() -> dict[str, Any]:
     return {**result, "data": {**data, "url": f"/screenshots/{filename}"}}
 
 
+@app.get("/api/v1/scope/screen/live")
+async def scope_live_screen() -> Response:
+    """Capture through the existing scope screenshot tool and return raw PNG bytes."""
+    result = await runtime.scope_tool("scope_screenshot", {}, "api")
+    data = result.get("data")
+    if not isinstance(data, dict):
+        data = result
+    path = Path(str(data.get("path", "")))
+    try:
+        png_bytes = path.read_bytes()
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="Could not read captured scope screenshot") from exc
+    if not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise HTTPException(status_code=502, detail="Scope screenshot was not a valid PNG")
+    return Response(content=png_bytes, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
 @app.websocket("/ws/scope")
 async def scope_websocket(websocket: WebSocket) -> None:
     await websocket.accept()
@@ -585,6 +735,18 @@ async def post_chat(request: ChatRequest) -> dict[str, Any]:
         return JSONResponse(
             status_code=exc.status_code,
             content={"error": {"code": "bench_unavailable", "message": str(exc.detail)}},
+        )
+    except RateLimitError:
+        return JSONResponse(
+            status_code=429,
+            content={
+                "error": {
+                    "code": "llm_rate_limited",
+                    "message": "The model provider is still rate limiting after two retries. Please retry shortly.",
+                    "retryable": True,
+                    "retries": 2,
+                }
+            },
         )
     except Exception as exc:
         logging.exception("BenchBridge chat request failed (%s)", type(exc).__name__)
@@ -614,7 +776,7 @@ async def get_telemetry() -> dict[str, Any]:
     connection.row_factory = sqlite3.Row
     try:
         calls = [dict(row) for row in connection.execute(
-            "SELECT id AS call_id, run_id, timestamp, tool, source, arguments_json, status, result_json, "
+            "SELECT id AS call_id, run_id, timestamp, tool, device_id, source, arguments_json, status, result_json, "
             "refusal_reason, duration_ms FROM calls ORDER BY id DESC LIMIT 20"
         ).fetchall()]
         measurements = [dict(row) for row in connection.execute(

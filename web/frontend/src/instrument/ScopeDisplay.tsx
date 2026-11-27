@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { Activity, ArrowDownToLine, Clock3, Image as ImageIcon } from 'lucide-react'
-import { scopeApi, type Waveform } from './scopeApi'
+import { Activity, ArrowDownToLine, Clock3, Image as ImageIcon, RefreshCw } from 'lucide-react'
+import type { Waveform } from './scopeApi'
 import { channelColors, type ScopeState } from './scopeModel'
 
 type Props = {
@@ -10,8 +10,11 @@ type Props = {
   onExpand: () => void
   waveform: Waveform | null
   pending: boolean
+  connected: boolean
+  pollingEnabled: boolean
+  onTogglePolling: () => void
+  onRefreshNow: () => void
   setScreenshot: (url: string) => void
-  onError: (message: string) => void
 }
 
 function CanvasTrace({ state, waveform, pending }: { state: ScopeState; waveform: Waveform | null; pending: boolean }) {
@@ -101,19 +104,27 @@ function CanvasTrace({ state, waveform, pending }: { state: ScopeState; waveform
   </div>
 }
 
-export default function ScopeDisplay({ state, screenshot, screenshotTime, onExpand, waveform, pending, setScreenshot, onError }: Props) {
+export default function ScopeDisplay({ state, screenshot, screenshotTime, onExpand, waveform, pending, connected, pollingEnabled, onTogglePolling, onRefreshNow, setScreenshot }: Props) {
   const [mode, setMode] = useState<'plot' | 'mirror'>('plot')
+  const [imageState, setImageState] = useState<'loading' | 'loaded' | 'error'>('loading')
   const activeChannels = [1, 2, 3, 4].filter((channel) => state.channels[channel].enabled)
-  const captureTime = screenshotTime ? new Date(screenshotTime).toLocaleString() : 'No captured PNG yet'
+  const parsedCaptureTime = screenshotTime ? new Date(screenshotTime) : null
+  const captureTime = parsedCaptureTime && Number.isFinite(parsedCaptureTime.getTime()) ? parsedCaptureTime.toLocaleString() : 'No captured PNG yet'
   useEffect(() => {
-    if (mode !== 'mirror' || screenshot || pending) return
-    let active = true
-    void scopeApi.screenshot().then((result) => {
-      const url = result.data?.url
-      if (active && result.status === 'ok' && url) setScreenshot(url)
-    }).catch((error: unknown) => { if (active) onError(error instanceof Error ? error.message : 'Screenshot capture failed') })
-    return () => { active = false }
-  }, [mode, screenshot, pending, setScreenshot, onError])
+    if (mode !== 'mirror' || !connected || pending || screenshot) return
+    setImageState('loading')
+    setScreenshot(`/api/v1/scope/screen/live?t=${Date.now()}`)
+  }, [mode, connected, pending, screenshot, setScreenshot])
+
+  useEffect(() => {
+    if (!pollingEnabled || mode !== 'mirror' || !connected) return
+    const timer = window.setInterval(() => {
+      if (pending) return
+      setImageState('loading')
+      setScreenshot(`/api/v1/scope/screen/live?t=${Date.now()}`)
+    }, 2500)
+    return () => window.clearInterval(timer)
+  }, [pollingEnabled, mode, connected, pending, setScreenshot])
 
   const exportCsv = () => {
     if (!waveform) return
@@ -130,13 +141,16 @@ export default function ScopeDisplay({ state, screenshot, screenshotTime, onExpa
     <div className="display-heading">
       <div><div className="eyebrow">{mode === 'plot' ? 'Live instrument waveform' : 'Latest PNG screenshot'}</div><h2><Activity size={16} /> Scope display</h2></div>
       <div className="display-actions">
+        <button className="csv-button" aria-pressed={pollingEnabled} onClick={onTogglePolling}>Live Polling: {pollingEnabled ? 'ON' : 'PAUSED'}</button>
+        <button className="csv-button" onClick={() => { onRefreshNow(); setImageState('loading'); setScreenshot(`/api/v1/scope/screen/live?t=${Date.now()}`) }}><RefreshCw size={12} /> Refresh Now</button>
         <div className="display-mode-toggle"><button className={mode === 'plot' ? 'active' : ''} onClick={() => setMode('plot')}>PLOT</button><button className={mode === 'mirror' ? 'active' : ''} onClick={() => { setScreenshot(''); setMode('mirror') }}>SCREEN MIRROR</button></div>
         {mode === 'plot' && <button className="csv-button" disabled={!waveform} onClick={() => exportCsv()}><ArrowDownToLine size={12} /> CSV</button>}
       </div>
     </div>
     <div className="scope-plot-frame">
-      {mode === 'plot' ? <CanvasTrace state={state} waveform={waveform} pending={pending} /> : <button className="scope-mirror" disabled={!screenshot} onClick={onExpand}>
-        {screenshot ? <img src={screenshot} alt="Latest scope PNG screenshot" /> : <div className="mirror-empty"><ImageIcon size={23} /><span>Capture a screenshot with Bench Chat to populate the mirror.</span></div>}
+      {mode === 'plot' ? <CanvasTrace state={state} waveform={waveform} pending={pending} /> : <button className="scope-mirror" disabled={imageState !== 'loaded'} onClick={onExpand}>
+        {screenshot && imageState !== 'error' ? <img src={screenshot} alt="" onLoad={() => setImageState('loaded')} onError={() => setImageState('error')} style={{ visibility: imageState === 'loaded' ? 'visible' : 'hidden' }} /> : null}
+        {imageState !== 'loaded' && <div className="mirror-empty"><ImageIcon size={23} /><span>{imageState === 'error' ? 'Could not load scope display. Refresh to try again.' : connected ? 'Capturing the latest scope display…' : 'Waiting for an instrument connection.'}</span></div>}
       </button>}
     </div>
     <div className="display-footer">

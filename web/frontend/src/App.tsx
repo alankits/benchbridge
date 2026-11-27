@@ -8,8 +8,9 @@ import {
 } from 'lucide-react'
 import ScopeControls from './instrument/ScopeControls'
 import ScopeDisplay from './instrument/ScopeDisplay'
+import MultiInstrumentPanel from './instrument/MultiInstrumentPanel'
 import { type LocalCommand, type ScopeState } from './instrument/scopeModel'
-import { useInstrumentSync } from './instrument/useInstrumentSync'
+import { useInstrumentSync, type DeviceSnapshot } from './instrument/useInstrumentSync'
 import type { ScopeCommand } from './instrument/scopeApi'
 
 type BenchStatus = {
@@ -38,6 +39,7 @@ type AuditCall = {
   call_id: number
   timestamp: string
   tool: string
+  device_id: string
   status: string
   duration_ms: number
   arguments_json: string
@@ -117,7 +119,14 @@ function App() {
   const [busy, setBusy] = useState(false)
   const [expandedImage, setExpandedImage] = useState(false)
   const [lastScreenshot, setLastScreenshot] = useState<string | null>(null)
-  const instrument = useInstrumentSync()
+  const [selectedDeviceId, setSelectedDeviceId] = useState('scope')
+  const [screenshotTime, setScreenshotTime] = useState<string | undefined>()
+  const [pollingEnabled, setPollingEnabled] = useState(false)
+  const instrument = useInstrumentSync(pollingEnabled)
+  const updateScreenshot = useCallback((url: string) => {
+    setLastScreenshot(url)
+    setScreenshotTime(new Date().toISOString())
+  }, [])
   const scopeState = instrument.state
   const localPending = instrument.pending
   const [debouncePending, setDebouncePending] = useState(false)
@@ -155,6 +164,15 @@ function App() {
     } catch { /* The API may be starting; the header reflects its next successful poll. */ }
   }, [])
 
+  const refreshDevices = useCallback(async () => {
+    try {
+      const response = await fetch('/api/v1/devices')
+      if (!response.ok) return
+      const payload = await response.json() as { devices?: DeviceSnapshot[] }
+      if (payload.devices) instrument.setDevices(payload.devices)
+    } catch { /* Keep the latest registry state while the API reconnects. */ }
+  }, [instrument.setDevices])
+
   useEffect(() => {
     let active = true
     const load = async () => {
@@ -167,17 +185,22 @@ function App() {
         if (active) setStatus(null)
       }
       await refreshTelemetry()
+      await refreshDevices()
     }
     void load()
     const interval = window.setInterval(() => { void load() }, 4000)
     return () => { active = false; window.clearInterval(interval) }
-  }, [refreshTelemetry])
+  }, [refreshDevices, refreshTelemetry])
 
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }) }, [messages, busy])
   useEffect(() => () => { if (controlTimerRef.current != null) window.clearTimeout(controlTimerRef.current) }, [])
 
-  const screenshot = lastScreenshot ?? telemetry.latest_screenshot?.url ?? null
-  const screenshotTime = telemetry.latest_screenshot?.path.split('_call_')[1]?.replace('.png', '')
+  const screenshot = lastScreenshot
+  const selectedDevice = instrument.devices.find((device) => device.device_id === selectedDeviceId) ?? instrument.devices[0]
+  const selectedOnline = selectedDevice?.type === 'oscilloscope'
+    ? instrument.instrumentOnline ?? selectedDevice.connected
+    : selectedDevice?.connected === true
+  const instrumentStatus = selectedOnline == null ? 'CONNECTING' : selectedOnline ? 'ONLINE' : 'OFFLINE'
   const metrics = useMemo(() => [
     { label: 'Frequency', quantity: 'frequency', icon: Activity },
     { label: 'Peak to peak', quantity: 'vpp', icon: Zap },
@@ -244,57 +267,86 @@ function App() {
         <div className="flex min-w-0 items-center gap-3">
           <div className="brand-mark"><Activity size={19} strokeWidth={2.2} /></div>
           <div className="min-w-0">
-            <div className="flex items-center gap-2"><h1 className="text-[15px] font-semibold tracking-tight">BenchBridge</h1><span className="brand-divider" /><span className="hidden text-[10px] font-medium uppercase tracking-[.18em] text-slate-500 sm:inline">Scope console</span></div>
-            <p className="mt-0.5 truncate text-[11px] text-slate-500">{displayInstrument(status?.identity)}</p>
+            <div className="flex items-center gap-2"><h1 className="text-[15px] font-semibold tracking-tight">BenchBridge</h1><span className="brand-divider" /><span className="hidden text-[10px] font-medium uppercase tracking-[.18em] text-slate-500 sm:inline">Instrument bench</span></div>
+            <p className="mt-0.5 truncate text-[11px] text-slate-500">{selectedDevice?.model ?? displayInstrument(status?.identity)}</p>
           </div>
         </div>
         <div className="flex items-center gap-2.5 sm:gap-3">
           <div className="connection-pill">
-            <span className={`status-dot ${instrument.connection === 'Connected' ? 'bg-emerald-400 shadow-[0_0_9px_#34d399]' : instrument.connection === 'Offline' ? 'bg-rose-400' : 'bg-amber-400'}`} />
-            <span className="font-mono text-[10px] font-semibold tracking-[.12em]">{instrument.connection.toUpperCase()}</span>
+            <span className={`status-dot ${selectedOnline === true ? 'bg-emerald-400 shadow-[0_0_9px_#34d399]' : selectedOnline === false ? 'bg-rose-400' : 'bg-amber-400'}`} />
+            <span className="font-mono text-[10px] font-semibold tracking-[.12em]">{instrumentStatus}</span>
             <span className="hidden h-3 w-px bg-slate-700 sm:block" />
-            <span className="hidden max-w-[205px] truncate text-[10px] text-slate-400 sm:inline">{status ? displayInstrument(status.identity) : 'Instrument offline'}</span>
+            <span className="hidden max-w-[205px] truncate text-[10px] text-slate-400 sm:inline">{selectedDevice?.identity ? displayInstrument(selectedDevice.identity) : selectedDevice?.model ?? (status ? displayInstrument(status.identity) : 'Bench instruments')}</span>
           </div>
+          <label className="instrument-selector" title="Select an instrument">
+            <span>DEVICE</span>
+            <select value={selectedDevice?.device_id ?? selectedDeviceId} onChange={(event) => {
+              const nextId = event.target.value
+              setSelectedDeviceId(nextId)
+              if (instrument.devices.find((device) => device.device_id === nextId)?.type !== 'oscilloscope') setPollingEnabled(false)
+            }}>
+              {instrument.devices.map((device) => <option value={device.device_id} key={device.device_id}>
+                {device.connected ? '●' : '○'} {device.model} · {device.device_id}
+              </option>)}
+            </select>
+          </label>
           <div className="model-badge"><Bot size={13} /><span>{status?.model ?? '—'}</span></div>
           <button className="reset-button" onClick={() => void resetChat()} title="Reset chat"><RotateCcw size={14} /><span className="hidden sm:inline">Reset chat</span></button>
         </div>
       </header>
 
       <div className="workspace">
-        <ScopeControls state={scopeState} mutate={mutateScope} pending={localPending || debouncePending} />
+        {selectedDevice?.type === 'oscilloscope' ? <ScopeControls state={scopeState} mutate={mutateScope} pending={localPending || debouncePending} /> :
+          <aside className="controls-sidebar auxiliary-sidebar">
+            <section className="panel-shell auxiliary-overview">
+              <div className="eyebrow">Selected instrument</div><h2>{selectedDevice?.model ?? 'No device selected'}</h2>
+              <code>{selectedDevice?.device_id ?? '—'}</code>
+              <div className="aux-overview-row"><span>Type</span><b>{selectedDevice?.type?.toUpperCase() ?? '—'}</b></div>
+              <div className="aux-overview-row"><span>Backend</span><b>{selectedDevice?.backend ?? '—'}</b></div>
+              <div className="aux-overview-row"><span>Connection</span><b className={selectedDevice?.connected ? 'text-emerald-300' : 'text-rose-300'}>{selectedDevice?.connected ? 'ONLINE' : 'OFFLINE'}</b></div>
+              {selectedDevice?.safety && <div className="aux-safety"><div className="eyebrow">Safety profile</div>{Object.entries(selectedDevice.safety).map(([key, value]) => <div key={key}><span>{key.replace(/_/g, ' ')}</span><b>{String(value)}</b></div>)}</div>}
+            </section>
+          </aside>}
 
         <div className="instrument-main">
-          <ScopeDisplay state={scopeState} screenshot={screenshot} screenshotTime={screenshotTime} onExpand={() => setExpandedImage(true)}
-            waveform={instrument.waveform} pending={localPending} setScreenshot={setLastScreenshot} onError={instrument.showError} />
-          <section className="metrics-section portal-metrics">
-            <div className="section-title"><div><div className="eyebrow">Most recent values</div><h2>Measurements</h2></div><span className="mono-label">CH1</span></div>
-            <div className="metric-grid">
-              {metrics.map(({ label, value, unit, icon: Icon }) => <div className="metric-card" key={label}>
-                <div className="metric-label"><Icon size={13} /> {label}</div>
-                <div className="metric-value">{value}<span>{unit}</span></div>
-              </div>)}
-            </div>
-          </section>
+          {selectedDevice?.type === 'oscilloscope' ? <>
+            <ScopeDisplay state={scopeState} screenshot={screenshot} screenshotTime={screenshotTime} onExpand={() => setExpandedImage(true)}
+              waveform={instrument.waveform} pending={localPending} connected={instrument.instrumentOnline === true}
+              pollingEnabled={pollingEnabled} onTogglePolling={() => setPollingEnabled((enabled) => !enabled)}
+              onRefreshNow={() => { setScreenshotTime(new Date().toISOString()); void instrument.refreshNow() }}
+              setScreenshot={updateScreenshot} />
+            <section className="metrics-section portal-metrics">
+              <div className="section-title"><div><div className="eyebrow">Most recent values</div><h2>Measurements</h2></div><span className="mono-label">CH1</span></div>
+              <div className="metric-grid">
+                {metrics.map(({ label, value, unit, icon: Icon }) => <div className="metric-card" key={label}>
+                  <div className="metric-label"><Icon size={13} /> {label}</div>
+                  <div className="metric-value">{value}<span>{unit}</span></div>
+                </div>)}
+              </div>
+            </section>
 
-          <div className="local-command-status" aria-live="polite">
-            <span className={`status-dot ${localPending ? 'bg-amber-300' : 'bg-emerald-400'}`} />
-            <span>{localPending || debouncePending ? 'Instrument command pending' : 'Shadow state synchronized'}</span>
-            {lastLocalCommand && <code>{lastLocalCommand.method} {lastLocalCommand.path}</code>}
-          </div>
+            <div className="local-command-status" aria-live="polite">
+              <span className={`status-dot ${localPending ? 'bg-amber-300' : 'bg-emerald-400'}`} />
+              <span>{localPending || debouncePending ? 'Instrument command pending' : 'Shadow state synchronized'}</span>
+              {lastLocalCommand && <code>{lastLocalCommand.method} {lastLocalCommand.path}</code>}
+            </div>
+          </> : selectedDevice ? <MultiInstrumentPanel device={selectedDevice} /> :
+            <section className="panel-shell auxiliary-device-panel">No configured instrument is available.</section>}
 
           <details className="panel-shell audit-drawer">
             <summary><div><div className="eyebrow">SQLite · latest activity</div><h2><TerminalSquare size={16} /> Audit log</h2></div><span className="record-count">{telemetry.calls.length.toString().padStart(2, '0')} EVENTS</span></summary>
             <div className="audit-table-wrap">
               <table className="audit-table">
-                <thead><tr><th>Call</th><th>Tool</th><th>Status</th><th className="text-right">Time</th></tr></thead>
+                <thead><tr><th>Call</th><th>Device</th><th>Tool</th><th>Status</th><th className="text-right">Time</th></tr></thead>
                 <tbody>
                   {telemetry.calls.slice(0, 12).map((call) => <tr key={call.call_id}>
                     <td className="font-mono text-slate-500">#{call.call_id}</td>
+                    <td className="font-mono text-cyan-300">{call.device_id ?? 'scope'}</td>
                     <td className="font-mono text-slate-300">{call.tool}</td>
                     <td><span className={`table-status ${call.status}`}>{call.status}</span></td>
                     <td className="text-right font-mono text-slate-500">{Number.isFinite(call.duration_ms) ? Number(call.duration_ms).toFixed(0) : '—'} ms</td>
                   </tr>)}
-                  {telemetry.calls.length === 0 && <tr><td colSpan={4} className="empty-row">No tool calls recorded yet</td></tr>}
+                  {telemetry.calls.length === 0 && <tr><td colSpan={5} className="empty-row">No tool calls recorded yet</td></tr>}
                 </tbody>
               </table>
             </div>

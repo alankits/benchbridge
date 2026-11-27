@@ -1,8 +1,24 @@
-instruments:
-  oscilloscope:
+primary_device_id: scope
+devices:
+  - device_id: scope
+    type: oscilloscope
     model: Keysight DSOX1204G
     serial: CN61037232
-    mac: 80-09-02-0C-16-8C
-    ip: 192.168.50.21
     visa_resource: TCPIP::192.168.50.21::INSTR
-    firmware: "02.11.2020062221"
+    enabled: true
+    safety:
+      profile: scope
+  - device_id: psu
+    type: psu
+    model: Keysight E36103B
+    visa_resource: TCPIP::192.168.50.22::INSTR
+    enabled: true
+    safety:
+      profile: psu
+  - device_id: dmm
+    type: dmm
+    model: Keysight 34461A
+    visa_resource: TCPIP::192.168.50.23::INSTR
+    enabled: true
+    safety:
+      profile: dmm

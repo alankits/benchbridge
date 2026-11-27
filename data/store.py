@@ -38,6 +38,7 @@ class DataStore:
                 run_id INTEGER NOT NULL REFERENCES runs(id),
                 timestamp TEXT NOT NULL,
                 tool TEXT NOT NULL,
+                device_id TEXT NOT NULL DEFAULT 'scope',
                 source TEXT NOT NULL DEFAULT 'mcp',
                 arguments_json TEXT NOT NULL,
                 status TEXT NOT NULL CHECK (status IN ('ok', 'refused', 'error')),
@@ -65,6 +66,8 @@ class DataStore:
         columns = {row[1] for row in self.connection.execute("PRAGMA table_info(calls)")}
         if "source" not in columns:
             self.connection.execute("ALTER TABLE calls ADD COLUMN source TEXT NOT NULL DEFAULT 'mcp'")
+        if "device_id" not in columns:
+            self.connection.execute("ALTER TABLE calls ADD COLUMN device_id TEXT NOT NULL DEFAULT 'scope'")
         self.connection.commit()
 
     @staticmethod
@@ -100,17 +103,18 @@ class DataStore:
         refusal_reason: str | None,
         duration_ms: float,
         source: str = "mcp",
+        device_id: str = "scope",
     ) -> int:
         if status not in {"ok", "refused", "error"}:
             raise ValueError("status must be 'ok', 'refused', or 'error'")
-        if source not in {"api", "llm", "mcp", "system"}:
-            raise ValueError("source must be api, llm, mcp, or system")
+        if source not in {"api", "llm", "mcp", "opencode", "system"}:
+            raise ValueError("source must be api, llm, mcp, opencode, or system")
         with self._lock:
             cursor = self.connection.execute(
                 """INSERT INTO calls
-                   (run_id, timestamp, tool, source, arguments_json, status, result_json, refusal_reason, duration_ms)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (run_id, self._now(), tool, source, self._json(arguments), status,
+                   (run_id, timestamp, tool, device_id, source, arguments_json, status, result_json, refusal_reason, duration_ms)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (run_id, self._now(), tool, device_id, source, self._json(arguments), status,
                  self._json(result), refusal_reason, float(duration_ms)),
             )
             self.connection.commit()

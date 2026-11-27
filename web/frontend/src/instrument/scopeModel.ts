@@ -11,6 +11,7 @@ export type ChannelState = {
 }
 
 export type ScopeState = {
+  connected?: boolean
   channels: Record<number, ChannelState>
   timebase_s: number
   horizontal_position_s: number

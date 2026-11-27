@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, RateLimitError
 from agent.config import load_project_env
 
 load_project_env()
@@ -27,14 +27,15 @@ EXPECTED_TOOLS = {
     "scope_autoscale", "scope_set_timebase", "scope_set_channel", "scope_set_trigger", "scope_wgen", "scope_acquire",
     "scope_default_setup", "scope_clear_display", "scope_set_horizontal_position",
     "scope_set_acquisition_type", "scope_set_trigger_sweep", "scope_force_trigger", "scope_math",
-    "scope_fft", "scope_cursors", "scope_setup_slot",
+    "scope_fft", "scope_cursors", "scope_setup_slot", "bench_devices",
+    "psu_configure", "psu_output", "psu_measure", "dmm_configure", "dmm_read",
 }
 
 SYSTEM_PROMPT = """You are an electronics bench characterization agent.
 Use the supplied session bench_status result as your initial instrument and
 safety check; call bench_status only when the user explicitly asks to refresh it.
 Capture a screenshot as evidence. In the final response, cite EVERY tool call
-executed for this run, including action confirmations such as scope_wgen and
+made during the current user request, including action confirmations such as scope_wgen and
 scope_set_timebase. Put [call_id: N] beside each associated result/action. Never
 omit an executed call ID, invent measurements, or invent call identifiers. Do not assume
 numeric operating limits; use bench_status and tool refusals to learn what is
@@ -44,9 +45,32 @@ and distinguish measurements from observations. Do not enable Gen Out unless the
 user explicitly asks for generated output. Batch independent read-only measurements
 and screenshot requests in the same tool-call turn. For characterization, request
 frequency, vpp, vrms, and mean together. Avoid repeated measurements unless asked.
+Discover instruments with bench_devices before calling PSU or DMM tools. Use their
+device_id exactly as returned; never assume a configured PSU output is safe to enable.
 Control enums: function is SIN, SQU, RAMP, or DC; coupling is DC or AC; slope is
 POS, NEG, or EITH. Acquisition types are NORM, PEAK, AVER, or HRES; trigger
-sweep is AUTO or NORM; math operations are ADD, SUBT, or MULT."""
+sweep is AUTO or NORM; math operations are ADD, SUBT, or MULT. Before finalizing,
+check that every executed call ID appears in the final response as [call_id: N].
+If any are missing, add a compact footer in this form: Executed calls:
+[call_id: N] [call_id: N]."""
+
+
+async def create_chat_completion_with_retry(
+    client: Any,
+    *,
+    retry_delays: tuple[float, ...] = (4.0, 8.0),
+    sleep: Any = asyncio.sleep,
+    **kwargs: Any,
+) -> Any:
+    """Retry provider rate limits twice with bounded exponential backoff."""
+    for attempt in range(len(retry_delays) + 1):
+        try:
+            return await client.chat.completions.create(**kwargs)
+        except RateLimitError:
+            if attempt >= len(retry_delays):
+                raise
+            await sleep(retry_delays[attempt])
+    raise AssertionError("unreachable")
 
 
 def llm_request_options(base_url: str) -> dict[str, Any]:
@@ -135,7 +159,7 @@ def ensure_all_call_ids_cited(report: str, executed_call_ids: set[int]) -> str:
     report = normalize_report_citations(report).rstrip()
     cited = {int(value) for value in re.findall(r"\[call_id:\s*(\d+)\]", report)}
     if executed_call_ids - cited:
-        footer = "Tool call references: " + " ".join(
+        footer = "Executed calls: " + " ".join(
             f"[call_id: {call_id}]" for call_id in sorted(executed_call_ids)
         )
         return f"{report}\n\n{footer}" if report else footer
@@ -177,7 +201,7 @@ async def run_agent(
     """Run a bounded MCP tool loop and return report, citation result, details, tools."""
     base_url = base_url or os.environ.get("LLM_BASE_URL", "http://localhost:11434/v1")
     api_key = api_key or os.environ.get("LLM_API_KEY", "ollama")
-    client = AsyncOpenAI(base_url=base_url, api_key=api_key)
+    client = AsyncOpenAI(base_url=base_url, api_key=api_key, max_retries=0)
     request_options = llm_request_options(base_url)
     env = os.environ.copy()
     server_command = [sys.executable, "-m", "server.mcp_server", "--backend", backend]
@@ -211,7 +235,8 @@ async def run_agent(
                 consecutive_refusals = 0
 
                 while True:
-                    completion = await client.chat.completions.create(
+                    completion = await create_chat_completion_with_retry(
+                        client,
                         model=model,
                         messages=messages,
                         tools=tools if stop_reason is None else None,

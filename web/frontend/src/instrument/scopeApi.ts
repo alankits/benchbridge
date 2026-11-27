@@ -31,8 +31,30 @@ export const scopeApi = {
   state: () => request<ScopeState>('/api/v1/scope/state'),
   cursors: () => request<ScopeState['cursors']>('/api/v1/scope/cursors'),
   measure: (channel = 1, quantity = 'vpp') => request<ApiEnvelope<Measurement>>(`/api/v1/scope/measure?channel=${channel}&quantity=${encodeURIComponent(quantity)}`),
-  waveform: (channel = 1, points = 1000) => request<ApiEnvelope<Waveform>>(`/api/v1/scope/waveform?channel=${channel}&points=${points}`),
-  screenshot: () => request<ApiEnvelope<{ path: string; url: string }>>('/api/v1/scope/screenshot', { method: 'POST' }),
+  waveform: async (channel = 1, points = 1000) => {
+    const payload = await request<ApiEnvelope<Waveform> & Partial<Waveform>>(`/api/v1/scope/waveform?channel=${channel}&points=${points}`)
+    const data = payload.data ?? (Array.isArray(payload.time_s) && Array.isArray(payload.voltage_v)
+      ? {
+          channel: payload.channel ?? channel,
+          points: payload.points ?? Math.min(payload.time_s.length, payload.voltage_v.length),
+          min_v: payload.min_v ?? Math.min(...payload.voltage_v),
+          max_v: payload.max_v ?? Math.max(...payload.voltage_v),
+          time_s: payload.time_s,
+          voltage_v: payload.voltage_v,
+        }
+      : undefined)
+    return { ...payload, data }
+  },
+  screenshot: async () => {
+    const payload = await request<ApiEnvelope<{ path?: string; url?: string }> & { path?: string; url?: string }>(
+      '/api/v1/scope/screenshot', { method: 'POST' },
+    )
+    const data = payload.data ?? {}
+    const path = data.path ?? payload.path
+    const filename = path?.split('/').pop()
+    const url = data.url ?? payload.url ?? (filename ? `/screenshots/${filename}` : undefined)
+    return { ...payload, data: { ...data, path, url } }
+  },
   command: (command: ScopeCommand) => request<ApiEnvelope<Record<string, unknown>>>(command.path, {
     method: command.method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(command.body),
   }),

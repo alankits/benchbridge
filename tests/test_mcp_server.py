@@ -1,4 +1,4 @@
-"""Offline end-to-end test of the five safe MCP tools."""
+"""Offline end-to-end smoke test of the BenchBridge MCP tool set."""
 
 import argparse
 import hashlib
@@ -94,7 +94,7 @@ def main() -> None:
         finally:
             os.chdir(original_cwd)
 
-    print(f"MCP server gate passed ({backend}): 21 tools; 8 calls (6 ok, 2 refused); 2 measurements; 1 artifact.")
+    print(f"MCP server gate passed ({backend}): {len(EXPECTED_TOOLS)} tools; 8 calls (6 ok, 2 refused); 2 measurements; 1 artifact.")
 
 
 if __name__ == "__main__":
