@@ -15,6 +15,8 @@ type Props = {
   onTogglePolling: () => void
   onRefreshNow: () => void
   setScreenshot: (url: string) => void
+  onSavePng: () => void
+  onSyncScope: () => void
 }
 
 function CanvasTrace({ state, waveform, pending }: { state: ScopeState; waveform: Waveform | null; pending: boolean }) {
@@ -104,7 +106,7 @@ function CanvasTrace({ state, waveform, pending }: { state: ScopeState; waveform
   </div>
 }
 
-export default function ScopeDisplay({ state, screenshot, screenshotTime, onExpand, waveform, pending, connected, pollingEnabled, onTogglePolling, onRefreshNow, setScreenshot }: Props) {
+export default function ScopeDisplay({ state, screenshot, screenshotTime, onExpand, waveform, pending, connected, pollingEnabled, onTogglePolling, onRefreshNow, setScreenshot, onSavePng, onSyncScope }: Props) {
   const [mode, setMode] = useState<'plot' | 'mirror'>('plot')
   const [imageState, setImageState] = useState<'loading' | 'loaded' | 'error'>('loading')
   const activeChannels = [1, 2, 3, 4].filter((channel) => state.channels[channel].enabled)
@@ -141,9 +143,11 @@ export default function ScopeDisplay({ state, screenshot, screenshotTime, onExpa
     <div className="display-heading">
       <div><div className="eyebrow">{mode === 'plot' ? 'Live instrument waveform' : 'Latest PNG screenshot'}</div><h2><Activity size={16} /> Scope display</h2></div>
       <div className="display-actions">
-        <button className="csv-button" aria-pressed={pollingEnabled} onClick={onTogglePolling}>Live Polling: {pollingEnabled ? 'ON' : 'PAUSED'}</button>
+        <div className="display-mode-toggle"><button className={mode === 'mirror' ? 'active' : ''} onClick={() => { setScreenshot(''); setMode('mirror') }}>SCREEN MIRROR</button><button className={mode === 'plot' ? 'active' : ''} onClick={() => setMode('plot')}>PLOT</button></div>
+        <button className="csv-button" aria-pressed={pollingEnabled} onClick={onTogglePolling}>Live Sync: {pollingEnabled ? 'ON' : 'PAUSED'}</button>
+        <button className="csv-button" onClick={onSyncScope}>Sync from Scope</button>
         <button className="csv-button" onClick={() => { onRefreshNow(); setImageState('loading'); setScreenshot(`/api/v1/scope/screen/live?t=${Date.now()}`) }}><RefreshCw size={12} /> Refresh Now</button>
-        <div className="display-mode-toggle"><button className={mode === 'plot' ? 'active' : ''} onClick={() => setMode('plot')}>PLOT</button><button className={mode === 'mirror' ? 'active' : ''} onClick={() => { setScreenshot(''); setMode('mirror') }}>SCREEN MIRROR</button></div>
+        <button className="csv-button" onClick={onSavePng}>Save PNG</button>
         {mode === 'plot' && <button className="csv-button" disabled={!waveform} onClick={() => exportCsv()}><ArrowDownToLine size={12} /> CSV</button>}
       </div>
     </div>

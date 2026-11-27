@@ -42,9 +42,9 @@ export function useInstrumentSync(pollingEnabled: boolean) {
     setState((current) => ({ ...current, cursors }))
   }, [])
 
-  const reloadState = useCallback(async () => {
+  const reloadState = useCallback(async (refresh = false) => {
     try {
-      const next = await scopeApi.state()
+      const next = await scopeApi.state(refresh)
       applyState(next)
       return next
     } catch (error) {
@@ -78,6 +78,7 @@ export function useInstrumentSync(pollingEnabled: boolean) {
   const refreshNow = useCallback(async () => {
     if (pendingCount > 0 || instrumentOnline !== true) return
     try {
+      applyState(await scopeApi.state(true))
       const [waveformResult, ...values] = await Promise.all([
         scopeApi.waveform(state.trigger.source, 1000),
         ...['frequency', 'vpp', 'vrms', 'mean'].map((quantity) => scopeApi.measure(1, quantity)),
@@ -89,7 +90,7 @@ export function useInstrumentSync(pollingEnabled: boolean) {
     } catch (error) {
       showError(error instanceof Error ? error.message : 'Instrument refresh failed')
     }
-  }, [instrumentOnline, pendingCount, showError, state.trigger.source])
+  }, [applyState, instrumentOnline, pendingCount, showError, state.trigger.source])
 
   useEffect(() => {
     let stopped = false
@@ -128,7 +129,10 @@ export function useInstrumentSync(pollingEnabled: boolean) {
     let active = true
     let timer: number
     const poll = async () => {
-      if (pendingCount === 0) await refreshNowQuietly()
+      if (pendingCount === 0) {
+        try { applyState(await scopeApi.state(true)) } catch { /* Retain the last confirmed hardware state. */ }
+        await refreshNowQuietly()
+      }
       if (active) timer = window.setTimeout(() => void poll(), 2500)
     }
     const refreshNowQuietly = async () => {
@@ -146,7 +150,7 @@ export function useInstrumentSync(pollingEnabled: boolean) {
     }
     timer = window.setTimeout(() => void poll(), 2500)
     return () => { active = false; window.clearTimeout(timer) }
-  }, [pollingEnabled, instrumentOnline, pendingCount, refreshNow, state.trigger.source])
+  }, [pollingEnabled, instrumentOnline, pendingCount, refreshNow, state.trigger.source, applyState])
 
   return { state, setState: applyState, optimistic, instrumentOnline, pending: pendingCount > 0, waveform, measurements, devices, setDevices, toast, clearToast: () => setToast(null), execute, reloadState, refreshNow, showError }
 }

@@ -1,6 +1,8 @@
 """Offline simulator with the same public API as the hardware scope driver."""
 
 from pathlib import Path
+import struct
+import zlib
 
 import matplotlib
 
@@ -157,6 +159,52 @@ class SimScopeDriver:
         fig.savefig(path, format="png", facecolor=fig.get_facecolor())
         plt.close(fig)
         return str(path)
+
+    def screenshot_bytes(self) -> bytes:
+        """Render a compact dark PNG without pyplot or a temporary file."""
+        width, height = 960, 540
+        pixels = bytearray(width * height * 3)
+
+        def color(hex_value: str) -> tuple[int, int, int]:
+            return tuple(int(hex_value[index:index + 2], 16) for index in (1, 3, 5))
+
+        background, grid, trace = color("#000000"), color("#343b41"), color("#5ee75e")
+        pixels[:] = bytes(background) * (width * height)
+
+        def set_pixel(x: int, y: int, rgb: tuple[int, int, int]) -> None:
+            if 0 <= x < width and 0 <= y < height:
+                offset = (y * width + x) * 3
+                pixels[offset:offset + 3] = bytes(rgb)
+
+        left, right, top, bottom = 40, width - 20, 28, height - 28
+        for division in range(11):
+            x = left + (right - left) * division // 10
+            for y in range(top, bottom + 1): set_pixel(x, y, grid)
+        for division in range(9):
+            y = top + (bottom - top) * division // 8
+            for x in range(left, right + 1): set_pixel(x, y, grid)
+
+        samples = self.waveform(1, points=1000)["voltage_v"]
+        low, high = min(samples), max(samples)
+        span = max(high - low, 1e-12)
+        points = [(left + index * (right - left) // (len(samples) - 1),
+                   bottom - int((value - low) * (bottom - top) / span))
+                  for index, value in enumerate(samples)]
+        for (x0, y0), (x1, y1) in zip(points, points[1:]):
+            distance = max(abs(x1 - x0), abs(y1 - y0), 1)
+            for step_index in range(distance + 1):
+                x = x0 + (x1 - x0) * step_index // distance
+                y = y0 + (y1 - y0) * step_index // distance
+                set_pixel(x, y, trace)
+
+        raw = b"".join(b"\x00" + pixels[row * width * 3:(row + 1) * width * 3] for row in range(height))
+
+        def chunk(kind: bytes, data: bytes) -> bytes:
+            content = kind + data
+            return struct.pack(">I", len(data)) + content + struct.pack(">I", zlib.crc32(content) & 0xFFFFFFFF)
+
+        header = struct.pack(">2I5B", width, height, 8, 2, 0, 0, 0)
+        return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw, 3)) + chunk(b"IEND", b"")
 
     def autoscale(self) -> dict[str, int | float]:
         frequency = float(self.wgen["freq_hz"]) if self.wgen["enabled"] else 1000.0

@@ -14,14 +14,14 @@ import sqlite3
 import sys
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from openai import AsyncOpenAI, RateLimitError
 from pydantic import BaseModel, Field
 from drivers.broker import InstrumentBroker
-from drivers.factory import device_resource, load_inventory
+from drivers.factory import create_device_driver, device_resource, load_inventory
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from agent.config import load_project_env
@@ -541,7 +541,25 @@ async def get_devices() -> dict[str, Any]:
 
 
 @app.get("/api/v1/scope/state")
-async def scope_state() -> dict[str, Any]:
+async def scope_state(refresh: bool = Query(False)) -> dict[str, Any]:
+    if refresh and BACKEND == "hardware":
+        device = runtime.broker.for_device()
+        async with device.lock:
+            driver = await asyncio.to_thread(create_device_driver, {
+                "device_id": device.device_id, "type": "oscilloscope", "enabled": True,
+                "visa_resource": device.resource,
+            }, BACKEND)
+            try:
+                state = await asyncio.to_thread(driver.read_state)
+            finally:
+                close = getattr(driver, "close", None)
+                if close is not None:
+                    await asyncio.to_thread(close, safe=False)
+            runtime.broker.state.clear()
+            runtime.broker.state.update(state)
+            runtime.broker.connected = True
+            device.error = None
+            await runtime.broadcast_state()
     return runtime.broker.snapshot()
 
 
@@ -699,16 +717,25 @@ async def scope_screenshot() -> dict[str, Any]:
 
 @app.get("/api/v1/scope/screen/live")
 async def scope_live_screen() -> Response:
-    """Capture through the existing scope screenshot tool and return raw PNG bytes."""
-    result = await runtime.scope_tool("scope_screenshot", {}, "api")
-    data = result.get("data")
-    if not isinstance(data, dict):
-        data = result
-    path = Path(str(data.get("path", "")))
-    try:
-        png_bytes = path.read_bytes()
-    except (OSError, ValueError) as exc:
-        raise HTTPException(status_code=502, detail="Could not read captured scope screenshot") from exc
+    """Return an in-memory display capture; live polling is not archived or audited."""
+    device = runtime.broker.for_device()
+    async with device.lock:
+        config = {
+            "device_id": device.device_id, "type": "oscilloscope", "enabled": True,
+            "visa_resource": device.resource,
+        }
+        driver = (create_device_driver(config, BACKEND) if BACKEND == "sim"
+                  else await asyncio.to_thread(create_device_driver, config, BACKEND))
+        try:
+            png_bytes = (driver.screenshot_bytes() if BACKEND == "sim"
+                         else await asyncio.to_thread(driver.screenshot_bytes))
+        finally:
+            close = getattr(driver, "close", None)
+            if close is not None:
+                if BACKEND == "sim":
+                    close()
+                else:
+                    await asyncio.to_thread(close, safe=False)
     if not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
         raise HTTPException(status_code=502, detail="Scope screenshot was not a valid PNG")
     return Response(content=png_bytes, media_type="image/png", headers={"Cache-Control": "no-store"})

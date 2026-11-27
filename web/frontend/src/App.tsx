@@ -11,7 +11,7 @@ import ScopeDisplay from './instrument/ScopeDisplay'
 import MultiInstrumentPanel from './instrument/MultiInstrumentPanel'
 import { type LocalCommand, type ScopeState } from './instrument/scopeModel'
 import { useInstrumentSync, type DeviceSnapshot } from './instrument/useInstrumentSync'
-import type { ScopeCommand } from './instrument/scopeApi'
+import { scopeApi, type ScopeCommand } from './instrument/scopeApi'
 
 type BenchStatus = {
   backend: 'sim' | 'hardware'
@@ -40,6 +40,7 @@ type AuditCall = {
   timestamp: string
   tool: string
   device_id: string
+  source?: string
   status: string
   duration_ms: number
   arguments_json: string
@@ -122,6 +123,7 @@ function App() {
   const [selectedDeviceId, setSelectedDeviceId] = useState('scope')
   const [screenshotTime, setScreenshotTime] = useState<string | undefined>()
   const [pollingEnabled, setPollingEnabled] = useState(false)
+  const [drawer, setDrawer] = useState<'chat' | 'audit' | null>(null)
   const instrument = useInstrumentSync(pollingEnabled)
   const updateScreenshot = useCallback((url: string) => {
     setLastScreenshot(url)
@@ -262,36 +264,38 @@ function App() {
   }
 
   return (
-    <main className="min-h-screen bg-[#090c11] text-slate-100">
+    <main className="bench-console min-h-screen bg-[#0b0e13] text-slate-100">
       <header className="topbar">
-        <div className="flex min-w-0 items-center gap-3">
+        <div className="header-left flex min-w-0 items-center gap-3">
           <div className="brand-mark"><Activity size={19} strokeWidth={2.2} /></div>
           <div className="min-w-0">
-            <div className="flex items-center gap-2"><h1 className="text-[15px] font-semibold tracking-tight">BenchBridge</h1><span className="brand-divider" /><span className="hidden text-[10px] font-medium uppercase tracking-[.18em] text-slate-500 sm:inline">Instrument bench</span></div>
-            <p className="mt-0.5 truncate text-[11px] text-slate-500">{selectedDevice?.model ?? displayInstrument(status?.identity)}</p>
+            <h1 className="text-[15px] font-semibold tracking-tight">BenchBridge</h1>
+            <p className="mt-0.5 truncate text-[10px] text-slate-500">Phase 6 instrument bench</p>
           </div>
-        </div>
-        <div className="flex items-center gap-2.5 sm:gap-3">
+          <label className="instrument-selector" title="Select an instrument">
+            <span>INSTRUMENT</span>
+            <select value={selectedDevice?.device_id ?? selectedDeviceId} onChange={(event) => {
+              const nextId = event.target.value
+              setSelectedDeviceId(nextId)
+              if (instrument.devices.find((device) => device.device_id === nextId)?.type !== 'oscilloscope') setPollingEnabled(false)
+            }}>
+              {instrument.devices.map((device) => <option value={device.device_id} key={device.device_id}>{device.model} - {device.device_id}</option>)}
+            </select>
+          </label>
           <div className="connection-pill">
             <span className={`status-dot ${selectedOnline === true ? 'bg-emerald-400 shadow-[0_0_9px_#34d399]' : selectedOnline === false ? 'bg-rose-400' : 'bg-amber-400'}`} />
             <span className="font-mono text-[10px] font-semibold tracking-[.12em]">{instrumentStatus}</span>
             <span className="hidden h-3 w-px bg-slate-700 sm:block" />
             <span className="hidden max-w-[205px] truncate text-[10px] text-slate-400 sm:inline">{selectedDevice?.identity ? displayInstrument(selectedDevice.identity) : selectedDevice?.model ?? (status ? displayInstrument(status.identity) : 'Bench instruments')}</span>
           </div>
-          <label className="instrument-selector" title="Select an instrument">
-            <span>DEVICE</span>
-            <select value={selectedDevice?.device_id ?? selectedDeviceId} onChange={(event) => {
-              const nextId = event.target.value
-              setSelectedDeviceId(nextId)
-              if (instrument.devices.find((device) => device.device_id === nextId)?.type !== 'oscilloscope') setPollingEnabled(false)
-            }}>
-              {instrument.devices.map((device) => <option value={device.device_id} key={device.device_id}>
-                {device.connected ? '●' : '○'} {device.model} · {device.device_id}
-              </option>)}
-            </select>
-          </label>
+        </div>
+        <div className="header-actions flex items-center gap-2.5 sm:gap-3">
           <div className="model-badge"><Bot size={13} /><span>{status?.model ?? '—'}</span></div>
           <button className="reset-button" onClick={() => void resetChat()} title="Reset chat"><RotateCcw size={14} /><span className="hidden sm:inline">Reset chat</span></button>
+          <div className="header-segmented">
+            <button className={drawer === 'chat' ? 'active' : ''} onClick={() => setDrawer(drawer === 'chat' ? null : 'chat')}><MessageSquareText size={13} /> Bench Chat</button>
+            <button className={drawer === 'audit' ? 'active' : ''} onClick={() => setDrawer(drawer === 'audit' ? null : 'audit')}><TerminalSquare size={13} /> Audit Log</button>
+          </div>
         </div>
       </header>
 
@@ -314,7 +318,8 @@ function App() {
               waveform={instrument.waveform} pending={localPending} connected={instrument.instrumentOnline === true}
               pollingEnabled={pollingEnabled} onTogglePolling={() => setPollingEnabled((enabled) => !enabled)}
               onRefreshNow={() => { setScreenshotTime(new Date().toISOString()); void instrument.refreshNow() }}
-              setScreenshot={updateScreenshot} />
+              onSyncScope={() => { void instrument.reloadState(true).catch((error) => instrument.showError(error instanceof Error ? error.message : 'Scope sync failed')) }}
+              setScreenshot={updateScreenshot} onSavePng={() => { void scopeApi.screenshot().then((result) => { if (result.data?.url) { updateScreenshot(result.data.url); void refreshTelemetry() } }).catch((error) => instrument.showError(error instanceof Error ? error.message : 'Screenshot save failed')) }} />
             <section className="metrics-section portal-metrics">
               <div className="section-title"><div><div className="eyebrow">Most recent values</div><h2>Measurements</h2></div><span className="mono-label">CH1</span></div>
               <div className="metric-grid">
@@ -333,20 +338,21 @@ function App() {
           </> : selectedDevice ? <MultiInstrumentPanel device={selectedDevice} /> :
             <section className="panel-shell auxiliary-device-panel">No configured instrument is available.</section>}
 
-          <details className="panel-shell audit-drawer">
+          <details className="panel-shell audit-drawer" open={drawer === 'audit'}>
             <summary><div><div className="eyebrow">SQLite · latest activity</div><h2><TerminalSquare size={16} /> Audit log</h2></div><span className="record-count">{telemetry.calls.length.toString().padStart(2, '0')} EVENTS</span></summary>
             <div className="audit-table-wrap">
               <table className="audit-table">
-                <thead><tr><th>Call</th><th>Device</th><th>Tool</th><th>Status</th><th className="text-right">Time</th></tr></thead>
+                <thead><tr><th>Call</th><th>Device</th><th>Source</th><th>Tool</th><th>Status</th><th className="text-right">Time</th></tr></thead>
                 <tbody>
                   {telemetry.calls.slice(0, 12).map((call) => <tr key={call.call_id}>
                     <td className="font-mono text-slate-500">#{call.call_id}</td>
                     <td className="font-mono text-cyan-300">{call.device_id ?? 'scope'}</td>
+                    <td className="font-mono text-slate-500">{call.source ?? 'api'}</td>
                     <td className="font-mono text-slate-300">{call.tool}</td>
                     <td><span className={`table-status ${call.status}`}>{call.status}</span></td>
                     <td className="text-right font-mono text-slate-500">{Number.isFinite(call.duration_ms) ? Number(call.duration_ms).toFixed(0) : '—'} ms</td>
                   </tr>)}
-                  {telemetry.calls.length === 0 && <tr><td colSpan={5} className="empty-row">No tool calls recorded yet</td></tr>}
+                  {telemetry.calls.length === 0 && <tr><td colSpan={6} className="empty-row">No tool calls recorded yet</td></tr>}
                 </tbody>
               </table>
             </div>
@@ -354,7 +360,7 @@ function App() {
           </details>
         </div>
 
-        <section className="chat-panel panel-shell">
+        <section className={`chat-panel panel-shell ${drawer === 'chat' ? 'drawer-open' : ''}`}>
           <div className="panel-heading">
             <div><div className="eyebrow">AI workspace</div><h2><MessageSquareText size={16} /> Bench chat</h2></div>
             <div className="session-indicator"><span className="status-dot bg-cyan-400" /> SESSION ACTIVE</div>

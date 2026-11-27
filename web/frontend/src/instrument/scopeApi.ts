@@ -28,7 +28,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const scopeApi = {
-  state: () => request<ScopeState>('/api/v1/scope/state'),
+  state: (refresh = false) => request<ScopeState>(`/api/v1/scope/state${refresh ? '?refresh=true' : ''}`),
   cursors: () => request<ScopeState['cursors']>('/api/v1/scope/cursors'),
   measure: (channel = 1, quantity = 'vpp') => request<ApiEnvelope<Measurement>>(`/api/v1/scope/measure?channel=${channel}&quantity=${encodeURIComponent(quantity)}`),
   waveform: async (channel = 1, points = 1000) => {

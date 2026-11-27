@@ -68,13 +68,20 @@ class ScopeDriver:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.inst.chunk_size = 1024 * 1024
         self.inst.timeout = 20000
+        png_bytes = self.screenshot_bytes()
+        self._assert_no_errors()
+        path.write_bytes(png_bytes)
+        return str(path)
+
+    def screenshot_bytes(self) -> bytes:
+        """Capture the display without creating a file or audit record."""
+        self.inst.write(":HARDcopy:INKSaver OFF")
         png_bytes = self.inst.query_binary_values(
             ":DISP:DATA? PNG", datatype="B", container=bytes,
             chunk_size=1024 * 1024,
         )
         self._assert_no_errors()
-        path.write_bytes(png_bytes)
-        return str(path)
+        return png_bytes
 
     def waveform(self, channel: int, points: int = 1000) -> dict[str, int | list[float]]:
         if channel not in range(1, 5):
@@ -333,6 +340,8 @@ class ScopeDriver:
         acquisition = {"NORMAL": "NORM", "AVERAGE": "AVER", "HRESOLUTION": "HRES"}.get(
             acquisition_reply, acquisition_reply
         )
+        operation_condition = int(float(self.inst.query(":OPER:COND?")))
+        acquisition_state = "RUN" if operation_condition & 1 else "STOP"
         state = {
             "channels": channels,
             "display_clear_count": getattr(self, "_display_clear_count", 0),
@@ -347,7 +356,7 @@ class ScopeDriver:
                 "force_count": getattr(self, "_force_trigger_count", 0),
             },
             "acquisition": acquisition,
-            "acquisition_state": self._acquisition_state,
+            "acquisition_state": acquisition_state,
             "math": {
                 "operation": operation if operation in {"ADD", "SUBT", "MULT"} else "ADD",
                 "enabled": enabled(":FUNC:DISP?") and not fft_enabled,
@@ -429,11 +438,12 @@ class ScopeDriver:
         if output_state not in {"0", "OFF"}:
             raise RuntimeError(f"Waveform generator failed to turn off (state={output_state!r})")
 
-    def close(self) -> None:
+    def close(self, safe: bool = True) -> None:
         if self._closed:
             return
         try:
-            self.safe_shutdown()
+            if safe:
+                self.safe_shutdown()
         finally:
             self._closed = True
             self.inst.close()
