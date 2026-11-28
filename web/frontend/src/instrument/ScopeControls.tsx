@@ -1,13 +1,35 @@
 import { useState } from 'react'
 import { Activity, Bookmark, CircleStop, RotateCcw, ScanLine, Zap } from 'lucide-react'
 import RotaryKnob from './RotaryKnob'
+import type { MeasurementQuantity } from './scopeApi'
 import type { LocalCommand, ScopeState } from './scopeModel'
-import { channelColors, createDefaultScopeState, timebaseSteps, verticalSteps } from './scopeModel'
+import { channelColors, createDefaultScopeState, formatMeasurementValue, timebaseSteps, verticalSteps } from './scopeModel'
 
 type Props = {
   state: ScopeState
   mutate: (command: LocalCommand, update: (current: ScopeState) => ScopeState, continuous?: boolean) => void
   pending: boolean
+  measurements: ActiveMeasurement[]
+  onAddMeasurement: (channel: number, quantity: MeasurementQuantity) => Promise<void>
+  onClearMeasurements: () => Promise<void>
+}
+
+export type ActiveMeasurement = { channel: number; quantity: MeasurementQuantity; value: number | null; unit: string }
+
+const measurementOptions: { quantity: MeasurementQuantity; label: string; short: string }[] = [
+  { quantity: 'frequency', label: 'Frequency', short: 'Freq' },
+  { quantity: 'period', label: 'Period', short: 'Period' },
+  { quantity: 'vpp', label: 'Peak-to-Peak', short: 'Pk-Pk' },
+  { quantity: 'vrms', label: 'RMS', short: 'RMS' },
+  { quantity: 'mean', label: 'Average (Mean)', short: 'Avg' },
+  { quantity: 'max', label: 'Max', short: 'Max' },
+  { quantity: 'min', label: 'Min', short: 'Min' },
+  { quantity: 'duty_cycle', label: 'Duty Cycle', short: 'Duty' },
+  { quantity: 'rise_time', label: 'Rise Time', short: 'Rise' },
+]
+
+export function measurementLabel(quantity: MeasurementQuantity, channel: number) {
+  return `${measurementOptions.find((item) => item.quantity === quantity)?.short ?? quantity}(${channel})`
 }
 
 function formatSeconds(seconds: number) {
@@ -23,9 +45,13 @@ function formatHz(value: number) {
   return `${value.toPrecision(4)} Hz`
 }
 
-export default function ScopeControls({ state, mutate, pending }: Props) {
+export default function ScopeControls({ state, mutate, pending, measurements, onAddMeasurement, onClearMeasurements }: Props) {
   const [slot, setSlot] = useState(0)
   const [activeChannel, setActiveChannel] = useState(1)
+  const [functionPanel, setFunctionPanel] = useState<'acquire' | 'meas' | 'cursors' | 'math' | 'save' | null>(null)
+  const [measurementSource, setMeasurementSource] = useState(1)
+  const [measurementType, setMeasurementType] = useState<MeasurementQuantity>('frequency')
+  const [measurementBusy, setMeasurementBusy] = useState(false)
   const patch = (path: string, body: Record<string, unknown>, update: (current: ScopeState) => ScopeState, continuous = false) =>
     mutate({ method: 'POST', path, body }, update, continuous)
   const updateChannel = (channel: number, change: Partial<ScopeState['channels'][number]>, continuous = false) =>
@@ -104,10 +130,77 @@ export default function ScopeControls({ state, mutate, pending }: Props) {
           <RotaryKnob label="Offset · V" value={channel.offset_v} min={-40} max={40} step={0.01} accent={channelColors[activeChannel - 1]} format={(value) => `${value.toPrecision(3)} V`} onChange={(offset_v, continuous) => updateChannel(activeChannel, { offset_v }, continuous)} />
           <label className="compact-control"><span>Coupling</span><select value={channel.coupling} onChange={(event) => updateChannel(activeChannel, { coupling: event.target.value as 'AC' | 'DC' })}><option>DC</option><option>AC</option></select></label>
           <label className="compact-control"><span>Probe</span><select value={channel.probe} onChange={(event) => updateChannel(activeChannel, { probe: Number(event.target.value) })}>{[1, 10, 100, 1000].map((value) => <option key={value} value={value}>{value}×</option>)}</select></label>
-          <label className="compact-control"><span>Coupling quick</span><button className="coupling-key" onClick={() => updateChannel(activeChannel, { coupling: channel.coupling === 'DC' ? 'AC' : 'DC' })}>{channel.coupling} / {channel.coupling === 'DC' ? 'AC' : 'DC'}</button></label>
+          <div className="channel-options">
+            <button className={`channel-option ${channel.bw_limit ? 'enabled' : ''}`} aria-pressed={channel.bw_limit} onClick={() => updateChannel(activeChannel, { bw_limit: !channel.bw_limit })}><span>BW Limit</span><small>20 MHz</small></button>
+            <button className={`channel-option ${channel.invert ? 'enabled' : ''}`} aria-pressed={channel.invert} onClick={() => updateChannel(activeChannel, { invert: !channel.invert })}><span>Invert</span><small>{channel.invert ? 'ON' : 'OFF'}</small></button>
+          </div>
         </div>
       </div>
     </section>
+
+    <div className="function-bar" aria-label="Scope function buttons">
+      <button className={functionPanel === 'acquire' ? 'active' : ''} aria-expanded={functionPanel === 'acquire'} onClick={() => setFunctionPanel(functionPanel === 'acquire' ? null : 'acquire')}>Acquire</button>
+      <button className={functionPanel === 'meas' ? 'active' : ''} aria-expanded={functionPanel === 'meas'} onClick={() => {
+        const opening = functionPanel !== 'meas'
+        setFunctionPanel(opening ? 'meas' : null)
+        if (opening) setMeasurementSource(activeChannel)
+      }}>Meas</button>
+      <button className={functionPanel === 'cursors' ? 'active' : ''} aria-expanded={functionPanel === 'cursors'} onClick={() => setFunctionPanel(functionPanel === 'cursors' ? null : 'cursors')}>Cursors</button>
+      <button className={functionPanel === 'math' ? 'active' : ''} aria-expanded={functionPanel === 'math'} onClick={() => setFunctionPanel(functionPanel === 'math' ? null : 'math')}>Math / FFT</button>
+      <button className={functionPanel === 'save' ? 'active' : ''} aria-expanded={functionPanel === 'save'} onClick={() => setFunctionPanel(functionPanel === 'save' ? null : 'save')}>Save / Recall</button>
+    </div>
+
+    {functionPanel && <section className="function-panel" aria-label={`${functionPanel} controls`}>
+      {functionPanel === 'acquire' && <>
+        <h3>Acquire</h3>
+        <div className="acquisition-type">{(['NORM', 'PEAK', 'AVER', 'HRES'] as const).map((mode) => <button key={mode} className={state.acquisition === mode ? 'selected' : ''} onClick={() => patch('/api/v1/scope/acquire', { mode }, (current) => ({ ...current, acquisition: mode }))}>{mode}</button>)}</div>
+      </>}
+      {functionPanel === 'meas' && <>
+        <h3>Measurements</h3>
+        <div className="measurement-selectors">
+          <label className="compact-control"><span>Source</span><select value={measurementSource} onChange={(event) => setMeasurementSource(Number(event.target.value))}>{[1, 2, 3, 4].map((source) => <option key={source} value={source}>CH{source}</option>)}</select></label>
+          <label className="compact-control"><span>Type</span><select value={measurementType} onChange={(event) => setMeasurementType(event.target.value as MeasurementQuantity)}>{measurementOptions.map((item) => <option key={item.quantity} value={item.quantity}>{item.label}</option>)}</select></label>
+        </div>
+        <div className="function-panel-row">
+          <button className="instrument-action" disabled={measurementBusy || (measurements.length >= 4 && !measurements.some((item) => item.channel === measurementSource && item.quantity === measurementType))} onClick={() => {
+            setMeasurementBusy(true)
+            void onAddMeasurement(measurementSource, measurementType).finally(() => setMeasurementBusy(false))
+          }}>{measurementBusy ? 'Measuring…' : 'Add Measurement'}</button>
+          <button className="function-state-key" disabled={measurementBusy} onClick={() => {
+            setMeasurementBusy(true)
+            void onClearMeasurements().finally(() => setMeasurementBusy(false))
+          }}>Clear Meas</button>
+        </div>
+        <div className="active-measurement-list" aria-live="polite">
+          {measurements.map((item) => <div className="active-measurement-row" key={`${item.channel}:${item.quantity}`}>
+            <b>{measurementLabel(item.quantity, item.channel)}</b><span>{`${formatMeasurementValue(item.value)} ${item.value == null ? '' : item.unit}`}</span>
+          </div>)}
+          {measurements.length === 0 && <p>No active measurements. Add up to four.</p>}
+        </div>
+      </>}
+      {functionPanel === 'cursors' && <>
+        <h3>Cursors</h3>
+        <div className="function-panel-row"><span>Measurement cursors · {state.cursors.enabled ? 'ON' : 'OFF'}</span><button className={`function-state-key ${state.cursors.enabled ? 'enabled' : ''}`} aria-pressed={state.cursors.enabled} onClick={() => patch('/api/v1/scope/cursors', { ...state.cursors, enabled: !state.cursors.enabled }, (current) => ({ ...current, cursors: { ...current.cursors, enabled: !current.cursors.enabled } }))}>Toggle</button></div>
+        <div className="cursor-readouts"><span>ΔX <b>{state.cursors.x1_s == null || state.cursors.x2_s == null ? '—' : `${(state.cursors.x2_s - state.cursors.x1_s).toPrecision(3)} s`}</b></span><span>ΔY <b>{state.cursors.y1_v == null || state.cursors.y2_v == null ? '—' : `${(state.cursors.y2_v - state.cursors.y1_v).toPrecision(3)} V`}</b></span></div>
+      </>}
+      {functionPanel === 'math' && <>
+        <h3>Math / FFT</h3>
+        <div className="function-panel-row"><span>Math · {state.math.operation}</span><button className={`function-state-key ${state.math.enabled ? 'enabled' : ''}`} aria-pressed={state.math.enabled} onClick={() => patch('/api/v1/scope/math', { ...state.math, enabled: !state.math.enabled }, (current) => ({ ...current, math: { ...current.math, enabled: !current.math.enabled } }))}>{state.math.enabled ? 'ON' : 'OFF'}</button></div>
+        <label className="compact-control"><span>Math operation</span><select value={state.math.operation} onChange={(event) => {
+          const operation = event.target.value as ScopeState['math']['operation']
+          patch('/api/v1/scope/math', { ...state.math, operation }, (current) => ({ ...current, math: { ...current.math, operation } }))
+        }}>{['ADD', 'SUBT', 'MULT'].map((operation) => <option key={operation}>{operation}</option>)}</select></label>
+        <div className="function-panel-row"><span>FFT · CH{state.fft.source}</span><button className={`function-state-key ${state.fft.enabled ? 'enabled' : ''}`} aria-pressed={state.fft.enabled} onClick={() => patch('/api/v1/scope/fft', { enabled: !state.fft.enabled, source: state.fft.source }, (current) => ({ ...current, fft: { ...current.fft, enabled: !current.fft.enabled } }))}>{state.fft.enabled ? 'ON' : 'OFF'}</button></div>
+      </>}
+      {functionPanel === 'save' && <>
+        <h3>Save / Recall Setup</h3>
+        <label className="compact-control"><span>Setup slot</span><select value={slot} onChange={(event) => setSlot(Number(event.target.value))}>{Array.from({ length: 10 }, (_, index) => <option value={index} key={index}>Slot {index}</option>)}</select></label>
+        <div className="function-panel-row">
+          <button className="instrument-action" onClick={() => patch('/api/v1/scope/setup/slot', { action: 'save', slot }, (current) => ({ ...current, setup_slots: [...new Set([...current.setup_slots, slot])].sort() }))}><Bookmark size={12} /> Save setup</button>
+          <button className="instrument-action" disabled={!state.setup_slots.includes(slot)} onClick={() => patch('/api/v1/scope/setup/slot', { action: 'recall', slot }, (current) => current)}><RotateCcw size={12} /> Recall setup</button>
+        </div>
+      </>}
+    </section>}
 
     <div className="faceplate-dual-row gen-row">
       <section className="faceplate-section">
@@ -123,19 +216,6 @@ export default function ScopeControls({ state, mutate, pending }: Props) {
       </section>
     </div>
 
-    <details className="advanced-panel"><summary>Setup memory · acquisition · math · FFT · cursors</summary>
-      <div className="advanced-controls">
-        <label className="compact-control"><span>Setup slot</span><select value={slot} onChange={(event) => setSlot(Number(event.target.value))}>{Array.from({ length: 10 }, (_, index) => <option value={index} key={index}>Slot {index}</option>)}</select></label>
-        <button className="instrument-action" onClick={() => patch('/api/v1/scope/setup/slot', { action: 'save', slot }, (current) => ({ ...current, setup_slots: [...new Set([...current.setup_slots, slot])].sort() }))}><Bookmark size={12} /> Save slot</button>
-        <button className="instrument-action" disabled={!state.setup_slots.includes(slot)} onClick={() => patch('/api/v1/scope/setup/slot', { action: 'recall', slot }, (current) => current)}><RotateCcw size={12} /> Recall</button>
-        <div className="acquisition-type"><span>Acquisition type</span>{(['NORM', 'PEAK', 'AVER', 'HRES'] as const).map((mode) => <button key={mode} className={state.acquisition === mode ? 'selected' : ''} onClick={() => patch('/api/v1/scope/acquire', { mode }, (current) => ({ ...current, acquisition: mode }))}>{mode}</button>)}</div>
-        <div className="advanced-toggles">
-          <button aria-pressed={state.math.enabled} onClick={() => patch('/api/v1/scope/math', { ...state.math, enabled: !state.math.enabled }, (current) => ({ ...current, math: { ...current.math, enabled: !current.math.enabled } }))}>Math {state.math.enabled ? 'ON' : 'OFF'}</button>
-          <button aria-pressed={state.fft.enabled} onClick={() => patch('/api/v1/scope/fft', { enabled: !state.fft.enabled, source: state.fft.source }, (current) => ({ ...current, fft: { ...current.fft, enabled: !current.fft.enabled } }))}>FFT {state.fft.enabled ? 'ON' : 'OFF'}</button>
-          <button aria-pressed={state.cursors.enabled} onClick={() => patch('/api/v1/scope/cursors', { ...state.cursors, enabled: !state.cursors.enabled }, (current) => ({ ...current, cursors: { ...current.cursors, enabled: !current.cursors.enabled } }))}>Cursors {state.cursors.enabled ? 'ON' : 'OFF'}</button>
-          <button onClick={() => patch('/api/v1/scope/display/clear', {}, (current) => ({ ...current, display_clear_count: current.display_clear_count + 1 }))}>Clear display</button>
-        </div>
-      </div>
-    </details>
+    <button className="clear-display-key" onClick={() => patch('/api/v1/scope/display/clear', {}, (current) => ({ ...current, display_clear_count: current.display_clear_count + 1 }))}>Clear display</button>
   </aside>
 }

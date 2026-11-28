@@ -23,7 +23,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 MAX_TOOL_CALLS = 10
 MAX_CONSECUTIVE_REFUSALS = 3
 EXPECTED_TOOLS = {
-    "bench_status", "scope_measure", "scope_screenshot", "scope_waveform", "log_note",
+    "bench_status", "scope_measure", "scope_clear_measurements", "scope_screenshot", "scope_waveform", "log_note",
     "scope_autoscale", "scope_set_timebase", "scope_set_channel", "scope_set_trigger", "scope_wgen", "scope_acquire",
     "scope_default_setup", "scope_clear_display", "scope_set_horizontal_position",
     "scope_set_acquisition_type", "scope_set_trigger_sweep", "scope_force_trigger", "scope_math",

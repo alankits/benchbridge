@@ -3,8 +3,9 @@ import type { ScopeState } from './scopeModel'
 export type ApiEnvelope<T> = { status: 'ok' | 'refused' | 'error'; data?: T; call_id?: number; reason?: string; source?: string }
 export type Waveform = { channel: number; points: number; min_v: number; max_v: number; time_s: number[]; voltage_v: number[] }
 export type Measurement = { channel: number; quantity: string; value: number | null; unit: string }
+export type MeasurementQuantity = 'frequency' | 'period' | 'vpp' | 'vrms' | 'mean' | 'max' | 'min' | 'duty_cycle' | 'rise_time'
 export type ScopeCommand =
-  | { method: 'POST'; path: '/api/v1/scope/channel'; body: { channel: number; enabled?: boolean; scale_v?: number; offset_v?: number; coupling?: 'DC' | 'AC'; probe?: number } }
+  | { method: 'POST'; path: '/api/v1/scope/channel'; body: { channel: number; enabled?: boolean; scale_v?: number; offset_v?: number; coupling?: 'DC' | 'AC'; probe?: number; bw_limit?: boolean; invert?: boolean } }
   | { method: 'POST'; path: '/api/v1/scope/timebase'; body: { scale_s: number } }
   | { method: 'POST'; path: '/api/v1/scope/horizontal'; body: { position_s: number } }
   | { method: 'POST'; path: '/api/v1/scope/trigger'; body: { source: number; level_v: number; slope: 'POS' | 'NEG'; sweep?: 'AUTO' | 'NORM' } }
@@ -30,7 +31,8 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 export const scopeApi = {
   state: (refresh = false) => request<ScopeState>(`/api/v1/scope/state${refresh ? '?refresh=true' : ''}`),
   cursors: () => request<ScopeState['cursors']>('/api/v1/scope/cursors'),
-  measure: (channel = 1, quantity = 'vpp') => request<ApiEnvelope<Measurement>>(`/api/v1/scope/measure?channel=${channel}&quantity=${encodeURIComponent(quantity)}`),
+  measure: (channel = 1, quantity: MeasurementQuantity | string = 'vpp') => request<ApiEnvelope<Measurement>>(`/api/v1/scope/measure?channel=${channel}&quantity=${encodeURIComponent(quantity)}`),
+  clearMeasurements: () => request<ApiEnvelope<{ cleared: boolean }>>('/api/v1/scope/measure/clear', { method: 'POST' }),
   waveform: async (channel = 1, points = 1000) => {
     const payload = await request<ApiEnvelope<Waveform> & Partial<Waveform>>(`/api/v1/scope/waveform?channel=${channel}&points=${points}`)
     const data = payload.data ?? (Array.isArray(payload.time_s) && Array.isArray(payload.voltage_v)

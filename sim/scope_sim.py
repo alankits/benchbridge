@@ -17,7 +17,8 @@ class SimScopeDriver:
     def __init__(self) -> None:
         self.timebase_s = 0.0002
         self.channels = {
-            channel: {"enabled": True, "scale_v": 1.0, "coupling": "DC", "offset_v": 0.0, "probe": 10.0}
+            channel: {"enabled": True, "scale_v": 1.0, "coupling": "DC", "offset_v": 0.0, "probe": 10.0,
+                      "bw_limit": False, "invert": False}
             for channel in range(1, 5)
         }
         self.trigger = {"mode": "EDGE", "channel": 1, "level_v": 1.25, "slope": "POS"}
@@ -39,6 +40,7 @@ class SimScopeDriver:
         self.setup_slots: dict[int, dict[str, object]] = {}
         self.display_clear_count = 0
         self.force_trigger_count = 0
+        self.active_measurements: list[tuple[int, str]] = []
 
     def __enter__(self) -> "SimScopeDriver":
         return self
@@ -86,6 +88,8 @@ class SimScopeDriver:
             signal = np.zeros(points)
             noise = rng.normal(0.0, 0.001, points)
         voltage_v = signal + noise
+        if self.channels[channel].get("invert", False):
+            voltage_v = -voltage_v
         return {
             "channel": channel,
             "points": int(points),
@@ -95,47 +99,42 @@ class SimScopeDriver:
 
     def measure(self, channel: int, quantity: str) -> dict[str, int | str | float]:
         self._validate_channel(channel)
-        q = quantity.lower()
-        units = {"vpp": "V", "vrms": "V", "frequency": "Hz", "mean": "V", "phase": "deg"}
+        q = quantity.strip().lower().replace(" ", "_").replace("-", "_")
+        q = {"peak_to_peak": "vpp", "average": "mean", "avg": "mean", "duty": "duty_cycle", "risetime": "rise_time"}.get(q, q)
+        units = {"vpp": "V", "vrms": "V", "frequency": "Hz", "period": "s", "mean": "V",
+                 "max": "V", "min": "V", "duty_cycle": "%", "rise_time": "s", "phase": "deg"}
         if q not in units:
             raise ValueError(f"Unsupported quantity: {quantity}")
 
+        pair = (channel, q)
+        if pair not in self.active_measurements:
+            self.active_measurements.append(pair)
         rng = np.random.default_rng()
         if q == "phase":
             value = float(rng.normal(0.0, 0.05))
-        elif channel != 1:
-            value = float(rng.normal(0.0, 0.0015))
         else:
-            if self.wgen["enabled"]:
-                frequency = float(self.wgen["freq_hz"])
-                vpp = float(self.wgen["vpp"])
-                offset = float(self.wgen["offset_v"])
-                function = str(self.wgen["function"])
-                if function == "DC":
-                    nominal = {"frequency": 0.0, "vpp": 0.0, "vrms": abs(offset), "mean": offset}[q]
-                else:
-                    nominal_vrms = {
-                        "SIN": np.sqrt(offset**2 + vpp**2 / 8.0),
-                        "SQU": np.sqrt(offset**2 + vpp**2 / 4.0),
-                        "RAMP": np.sqrt(offset**2 + vpp**2 / 12.0),
-                    }[function]
-                    nominal = {
-                        "frequency": frequency,
-                        "vpp": vpp,
-                        "vrms": float(nominal_vrms),
-                        "mean": offset,
-                    }[q]
-                sigma = max(abs(nominal) * 0.005, vpp * 0.005, 1e-6)
-                value = float(rng.normal(nominal, sigma))
+            frequency = float(self.wgen["freq_hz"]) if self.wgen["enabled"] else 1000.0
+            vpp = float(self.wgen["vpp"]) if self.wgen["enabled"] else (2.5 if channel == 1 else 0.003)
+            offset = float(self.wgen["offset_v"]) if self.wgen["enabled"] else (1.25 if channel == 1 else 0.0)
+            function = str(self.wgen["function"]) if self.wgen["enabled"] else "SQU"
+            if channel != 1:
+                nominal = {"frequency": 0.0, "period": 0.0, "vpp": 0.003, "vrms": 0.0015,
+                           "mean": 0.0, "max": 0.0015, "min": -0.0015,
+                           "duty_cycle": 50.0, "rise_time": 3.5e-9}[q]
             else:
-                nominal = {
-                    "frequency": 1000.0,
-                    "vpp": 2.5,
-                    "vrms": np.sqrt((2.5**2) / 2),
-                    "mean": 1.25,
-                }[q]
-                value = float(rng.normal(nominal, 2.0 if q == "frequency" else 0.0125))
+                vrms = {"SIN": np.sqrt(offset**2 + vpp**2 / 8.0), "SQU": np.sqrt(offset**2 + vpp**2 / 4.0),
+                        "RAMP": np.sqrt(offset**2 + vpp**2 / 12.0), "DC": abs(offset)}[function]
+                nominal = {"frequency": frequency, "period": 1 / frequency if frequency else 0.0,
+                           "vpp": vpp, "vrms": float(vrms), "mean": offset,
+                           "max": offset + vpp / 2, "min": offset - vpp / 2,
+                           "duty_cycle": 50.0, "rise_time": 3.5e-9}[q]
+            sigma = max(abs(nominal) * (0.005 if q == "frequency" else 0.002), 1e-9)
+            value = float(rng.normal(nominal, sigma))
         return {"channel": channel, "quantity": q, "value": value, "unit": units[q]}
+
+    def clear_measurements(self) -> dict[str, bool]:
+        self.active_measurements.clear()
+        return {"cleared": True}
 
     def screenshot(self, save_path: str = "data/screenshots/scope_sim.png") -> str:
         waveform = self.waveform(1, points=1000)
@@ -225,6 +224,8 @@ class SimScopeDriver:
         enabled: bool | None = None,
         offset_v: float | None = None,
         probe: float | None = None,
+        bw_limit: bool | None = None,
+        invert: bool | None = None,
     ) -> dict[str, int | float | str | bool]:
         self._validate_channel(channel)
         config = self.channels[channel]
@@ -238,6 +239,10 @@ class SimScopeDriver:
             config["offset_v"] = float(offset_v)
         if probe is not None:
             config["probe"] = float(probe)
+        if bw_limit is not None:
+            config["bw_limit"] = bool(bw_limit)
+        if invert is not None:
+            config["invert"] = bool(invert)
         return {"channel": channel, **config}
 
     def acquire(self, mode: str) -> dict[str, str]:

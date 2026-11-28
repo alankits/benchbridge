@@ -2,12 +2,20 @@ export const channelColors = ['#facc15', '#22c55e', '#38bdf8', '#f43f5e'] as con
 export const verticalSteps = [0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10]
 export const timebaseSteps = [5e-9, 1e-8, 2e-8, 5e-8, 1e-7, 2e-7, 5e-7, 1e-6, 2e-6, 5e-6, 1e-5, 2e-5, 5e-5, 1e-4, 2e-4, 5e-4, 1e-3, 2e-3, 5e-3, 1e-2, 2e-2, 5e-2, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50]
 
+export function formatMeasurementValue(value: number | null) {
+  if (value == null) return 'No signal'
+  if (value !== 0 && (Math.abs(value) < 0.001 || Math.abs(value) >= 1e7)) return value.toExponential(3)
+  return value.toLocaleString(undefined, { maximumFractionDigits: 6 })
+}
+
 export type ChannelState = {
   enabled: boolean
   scale_v: number
   offset_v: number
   coupling: 'DC' | 'AC'
   probe: number
+  bw_limit: boolean
+  invert: boolean
 }
 
 export type ScopeState = {
@@ -34,6 +42,8 @@ export function createDefaultScopeState(): ScopeState {
       offset_v: 0,
       coupling: 'DC' as const,
       probe: 10,
+      bw_limit: false,
+      invert: false,
     }])) as Record<number, ChannelState>,
     timebase_s: 0.0002,
     horizontal_position_s: 0,

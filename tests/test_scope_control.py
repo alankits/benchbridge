@@ -26,7 +26,7 @@ def main() -> None:
             service = create_server(backend=backend, db_path=str(temp / "control.db"))
             try:
                 tools = {tool.name for tool in service.mcp._tool_manager.list_tools()}
-                assert tools == EXPECTED_TOOLS and len(tools) == 21, tools
+                assert tools == EXPECTED_TOOLS and len(tools) == 22, tools
 
                 timebase = service.scope_set_timebase(0.001)
                 channel = service.scope_set_channel(1, scale_v=0.5, coupling="DC", enabled=True)

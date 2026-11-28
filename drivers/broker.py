@@ -9,7 +9,8 @@ from typing import Any, Awaitable, Callable
 def _initial_scope_state() -> dict[str, Any]:
     return {
         "channels": {i: {"enabled": True, "scale_v": 1.0, "offset_v": 0.0,
-                         "coupling": "DC", "probe": 10.0} for i in range(1, 5)},
+                         "coupling": "DC", "probe": 10.0, "bw_limit": False, "invert": False}
+                     for i in range(1, 5)},
         "timebase_s": 0.0002,
         "horizontal_position_s": 0.0,
         "trigger": {"source": 1, "level_v": 1.25, "slope": "POS", "sweep": "AUTO", "force_count": 0},

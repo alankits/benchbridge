@@ -23,6 +23,7 @@ export function useInstrumentSync(pollingEnabled: boolean) {
   const [toast, setToast] = useState<Toast | null>(null)
   const [waveform, setWaveform] = useState<Waveform | null>(null)
   const [measurements, setMeasurements] = useState<Record<string, number | null>>({})
+  const [measurementChannel, setMeasurementChannel] = useState(1)
   const [devices, setDevices] = useState<DeviceSnapshot[]>([])
   const writeQueue = useRef(Promise.resolve())
   const toastTimer = useRef<number | null>(null)
@@ -84,6 +85,7 @@ export function useInstrumentSync(pollingEnabled: boolean) {
         ...['frequency', 'vpp', 'vrms', 'mean'].map((quantity) => scopeApi.measure(1, quantity)),
       ])
       if (waveformResult.status === 'ok' && waveformResult.data) setWaveform(waveformResult.data)
+      setMeasurementChannel(1)
       setMeasurements(Object.fromEntries(values.map((result, index) => [
         ['frequency', 'vpp', 'vrms', 'mean'][index], result.data?.value ?? null,
       ])))
@@ -91,6 +93,17 @@ export function useInstrumentSync(pollingEnabled: boolean) {
       showError(error instanceof Error ? error.message : 'Instrument refresh failed')
     }
   }, [applyState, instrumentOnline, pendingCount, showError, state.trigger.source])
+
+  const measureChannel = useCallback(async (channel: number) => {
+    try {
+      const quantities = ['frequency', 'vpp', 'vrms', 'mean']
+      const values = await Promise.all(quantities.map((quantity) => scopeApi.measure(channel, quantity)))
+      setMeasurementChannel(channel)
+      setMeasurements(Object.fromEntries(values.map((result, index) => [quantities[index], result.data?.value ?? null])))
+    } catch (error) {
+      showError(error instanceof Error ? error.message : `CH${channel} measurement failed`)
+    }
+  }, [showError])
 
   useEffect(() => {
     let stopped = false
@@ -143,6 +156,7 @@ export function useInstrumentSync(pollingEnabled: boolean) {
         ])
         if (!active) return
         if (waveformResult.status === 'ok' && waveformResult.data) setWaveform(waveformResult.data)
+        setMeasurementChannel(1)
         setMeasurements(Object.fromEntries(values.map((result, index) => [
           ['frequency', 'vpp', 'vrms', 'mean'][index], result.data?.value ?? null,
         ])))
@@ -152,5 +166,5 @@ export function useInstrumentSync(pollingEnabled: boolean) {
     return () => { active = false; window.clearTimeout(timer) }
   }, [pollingEnabled, instrumentOnline, pendingCount, refreshNow, state.trigger.source, applyState])
 
-  return { state, setState: applyState, optimistic, instrumentOnline, pending: pendingCount > 0, waveform, measurements, devices, setDevices, toast, clearToast: () => setToast(null), execute, reloadState, refreshNow, showError }
+  return { state, setState: applyState, optimistic, instrumentOnline, pending: pendingCount > 0, waveform, measurements, measurementChannel, devices, setDevices, toast, clearToast: () => setToast(null), execute, reloadState, refreshNow, measureChannel, showError }
 }

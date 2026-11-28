@@ -61,12 +61,14 @@ class ChatRequest(BaseModel):
 
 
 class ChannelRequest(BaseModel):
-    channel: int
+    channel: int | None = None
     scale_v: float | None = None
     offset_v: float | None = None
     coupling: str | None = None
     probe: float | None = None
     enabled: bool | None = None
+    bw_limit: bool | None = None
+    invert: bool | None = None
 
 
 class TimebaseRequest(BaseModel):
@@ -223,7 +225,7 @@ class Runtime:
             state["channels"] = {int(key): value for key, value in state["channels"].items()}
         elif name == "scope_set_channel":
             ch = int(args["channel"])
-            state["channels"][ch].update({k: v for k, v in data.items() if k in {"enabled", "scale_v", "offset_v", "coupling", "probe"}})
+            state["channels"][ch].update({k: v for k, v in data.items() if k in {"enabled", "scale_v", "offset_v", "coupling", "probe", "bw_limit", "invert"}})
         elif name == "scope_set_timebase": state["timebase_s"] = data.get("timebase_s", args["scale_s"])
         elif name == "scope_set_trigger":
             state["trigger"].update({"source": args["channel"], "level_v": args["level_v"],
@@ -600,7 +602,14 @@ async def dmm_read(device_id: str) -> dict[str, Any]:
 
 @app.post("/api/v1/scope/channel")
 async def scope_channel(request: ChannelRequest) -> dict[str, Any]:
+    if request.channel is None:
+        raise HTTPException(status_code=422, detail="channel is required")
     return await runtime.scope_tool("scope_set_channel", request.model_dump(), "api")
+
+
+@app.post("/api/v1/scope/channel/{channel}")
+async def scope_channel_by_path(channel: int, request: ChannelRequest) -> dict[str, Any]:
+    return await runtime.scope_tool("scope_set_channel", {**request.model_dump(exclude={"channel"}), "channel": channel}, "api")
 
 
 @app.post("/api/v1/scope/default")
@@ -689,6 +698,11 @@ async def scope_measure(channel: int = 1, quantity: str = "vpp") -> dict[str, An
     if result.get("data", {}).get("value") is not None and result["data"]["value"] >= 1e30:
         result["data"]["value"] = None
     return result
+
+
+@app.post("/api/v1/scope/measure/clear")
+async def scope_clear_measurements() -> dict[str, Any]:
+    return await runtime.scope_tool("scope_clear_measurements", {}, "api")
 
 
 @app.get("/api/v1/scope/waveform")

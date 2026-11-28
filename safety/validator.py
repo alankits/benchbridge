@@ -42,6 +42,8 @@ class ChannelConfigArguments(BaseModel):
     enabled: bool | None
     offset_v: float | None = None
     probe: float | None = None
+    bw_limit: bool | None = None
+    invert: bool | None = None
 
 
 class TriggerArguments(BaseModel):
@@ -186,10 +188,13 @@ class SafetyValidator:
         enabled: bool | None,
         offset_v: float | None = None,
         probe: float | None = None,
+        bw_limit: bool | None = None,
+        invert: bool | None = None,
     ) -> None:
         args = self._model(ChannelConfigArguments, {
             "channel": channel, "scale_v": scale_v, "coupling": coupling, "enabled": enabled,
             "offset_v": offset_v, "probe": probe,
+            "bw_limit": bw_limit, "invert": invert,
         }, "channel configuration")
         self._validate_channel(args.channel)
         scope = self._limits["scope"]

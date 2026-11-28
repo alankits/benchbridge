@@ -46,12 +46,18 @@ class ScopeDriver:
     def measure(self, channel: int, quantity: str) -> dict[str, int | str | float | None]:
         if channel not in range(1, 5):
             raise ValueError("channel must be between 1 and 4")
-        q = quantity.lower()
+        q = quantity.strip().lower().replace(" ", "_").replace("-", "_")
+        q = {"peak_to_peak": "vpp", "average": "mean", "avg": "mean", "duty": "duty_cycle", "risetime": "rise_time"}.get(q, q)
         commands = {
             "vpp": (f":MEAS:VPP? CHAN{channel}", "V"),
             "vrms": (f":MEAS:VRMS? DISP,AC,CHAN{channel}", "V"),
             "frequency": (f":MEAS:FREQ? CHAN{channel}", "Hz"),
+            "period": (f":MEAS:PER? CHAN{channel}", "s"),
             "mean": (f":MEAS:VAV? DISP,CHAN{channel}", "V"),
+            "max": (f":MEAS:VMAX? CHAN{channel}", "V"),
+            "min": (f":MEAS:VMIN? CHAN{channel}", "V"),
+            "duty_cycle": (f":MEAS:DUTY? CHAN{channel}", "%"),
+            "rise_time": (f":MEAS:RISE? CHAN{channel}", "s"),
             "phase": (":MEAS:PHAS? CHAN2,CHAN1", "deg"),
         }
         if q not in commands:
@@ -62,6 +68,11 @@ class ScopeDriver:
         if value >= 1e30:
             value = None
         return {"channel": channel, "quantity": q, "value": value, "unit": unit}
+
+    def clear_measurements(self) -> dict[str, bool]:
+        self.inst.write(":MEASure:CLEar")
+        self._assert_no_errors()
+        return {"cleared": True}
 
     def screenshot(self, save_path: str = "data/screenshots/scope.png") -> str:
         path = Path(save_path)
@@ -146,6 +157,8 @@ class ScopeDriver:
         enabled: bool | None = None,
         offset_v: float | None = None,
         probe: float | None = None,
+        bw_limit: bool | None = None,
+        invert: bool | None = None,
     ) -> dict[str, int | float | str | bool]:
         if channel not in range(1, 5):
             raise ValueError("channel must be between 1 and 4")
@@ -159,6 +172,10 @@ class ScopeDriver:
             self.inst.write(f":CHAN{channel}:OFFS {offset_v:.12g}")
         if probe is not None:
             self.inst.write(f":CHAN{channel}:PROB {probe:.12g}")
+        if bw_limit is not None:
+            self.inst.write(f":CHAN{channel}:BWLimit {'ON' if bw_limit else 'OFF'}")
+        if invert is not None:
+            self.inst.write(f":CHAN{channel}:INVert {'ON' if invert else 'OFF'}")
         result = {
             "channel": channel,
             "enabled": str(self.inst.query(f":CHAN{channel}:DISP?")).strip() in {"1", "ON"},
@@ -166,6 +183,8 @@ class ScopeDriver:
             "coupling": str(self.inst.query(f":CHAN{channel}:COUP?")).strip().upper(),
             "offset_v": float(self.inst.query(f":CHAN{channel}:OFFS?")),
             "probe": float(self.inst.query(f":CHAN{channel}:PROB?")),
+            "bw_limit": str(self.inst.query(f":CHAN{channel}:BWLimit?")).strip().upper() in {"1", "ON"},
+            "invert": str(self.inst.query(f":CHAN{channel}:INVert?")).strip().upper() in {"1", "ON"},
         }
         self._assert_no_errors()
         return result
@@ -324,6 +343,8 @@ class ScopeDriver:
                 "offset_v": number(f":CHAN{channel}:OFFS?"),
                 "coupling": str(self.inst.query(f":CHAN{channel}:COUP?")).strip().upper(),
                 "probe": number(f":CHAN{channel}:PROB?"),
+                "bw_limit": enabled(f":CHAN{channel}:BWLimit?"),
+                "invert": enabled(f":CHAN{channel}:INVert?"),
             }
         trigger_source = str(self.inst.query(":TRIG:EDGE:SOUR?")).strip().upper()
         operation = str(self.inst.query(":FUNC:OPER?")).strip().upper()

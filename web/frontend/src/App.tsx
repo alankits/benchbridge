@@ -1,17 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
   Activity, ArrowUpRight, Bot, Check, ChevronDown, CircleHelp,
-  Cpu, LoaderCircle, MessageSquareText, Radio,
-  RotateCcw, Send, ShieldCheck, TerminalSquare, Zap,
+  LoaderCircle, MessageSquareText,
+  RotateCcw, Send, ShieldCheck, TerminalSquare,
 } from 'lucide-react'
-import ScopeControls from './instrument/ScopeControls'
+import ScopeControls, { measurementLabel, type ActiveMeasurement } from './instrument/ScopeControls'
 import ScopeDisplay from './instrument/ScopeDisplay'
 import MultiInstrumentPanel from './instrument/MultiInstrumentPanel'
-import { type LocalCommand, type ScopeState } from './instrument/scopeModel'
+import { formatMeasurementValue, type LocalCommand, type ScopeState } from './instrument/scopeModel'
 import { useInstrumentSync, type DeviceSnapshot } from './instrument/useInstrumentSync'
-import { scopeApi, type ScopeCommand } from './instrument/scopeApi'
+import { scopeApi, type MeasurementQuantity, type ScopeCommand } from './instrument/scopeApi'
 
 type BenchStatus = {
   backend: 'sim' | 'hardware'
@@ -123,6 +123,7 @@ function App() {
   const [selectedDeviceId, setSelectedDeviceId] = useState('scope')
   const [screenshotTime, setScreenshotTime] = useState<string | undefined>()
   const [pollingEnabled, setPollingEnabled] = useState(false)
+  const [activeMeasurements, setActiveMeasurements] = useState<ActiveMeasurement[]>([])
   const [drawer, setDrawer] = useState<'chat' | 'audit' | null>(null)
   const instrument = useInstrumentSync(pollingEnabled)
   const updateScreenshot = useCallback((url: string) => {
@@ -203,19 +204,34 @@ function App() {
     ? instrument.instrumentOnline ?? selectedDevice.connected
     : selectedDevice?.connected === true
   const instrumentStatus = selectedOnline == null ? 'CONNECTING' : selectedOnline ? 'ONLINE' : 'OFFLINE'
-  const metrics = useMemo(() => [
-    { label: 'Frequency', quantity: 'frequency', icon: Activity },
-    { label: 'Peak to peak', quantity: 'vpp', icon: Zap },
-    { label: 'RMS voltage', quantity: 'vrms', icon: Radio },
-    { label: 'Mean voltage', quantity: 'mean', icon: Cpu },
-  ].map((item) => {
-    if (!Object.prototype.hasOwnProperty.call(instrument.measurements, item.quantity)) return { ...item, value: '—', unit: '' }
-    const value = instrument.measurements[item.quantity]
-    if (value == null) return { ...item, value: value === null ? 'No signal' : '—', unit: '' }
-    if (!Number.isFinite(value) || value >= 1e30) return { ...item, value: 'No signal', unit: '' }
-    const unit = item.quantity === 'frequency' ? 'Hz' : 'V'
-    return { ...item, value: value.toLocaleString(undefined, { maximumFractionDigits: item.quantity === 'frequency' ? 2 : 3 }), unit }
-  }), [instrument.measurements])
+  const addMeasurement = async (channel: number, quantity: MeasurementQuantity) => {
+    try {
+      const response = await scopeApi.measure(channel, quantity)
+      if (response.status !== 'ok' || !response.data) throw new Error(response.reason ?? 'Measurement failed')
+      setActiveMeasurements((current) => {
+        const next = [...current]
+        const existing = next.findIndex((item) => item.channel === channel && item.quantity === quantity)
+        const measurement = { channel, quantity, value: response.data!.value, unit: response.data!.unit }
+        if (existing >= 0) next[existing] = measurement
+        else if (next.length < 4) next.push(measurement)
+        return next
+      })
+      void refreshTelemetry()
+    } catch (error) {
+      instrument.showError(error instanceof Error ? error.message : 'Measurement failed')
+    }
+  }
+
+  const clearMeasurements = async () => {
+    try {
+      const response = await scopeApi.clearMeasurements()
+      if (response.status !== 'ok') throw new Error(response.reason ?? 'Could not clear measurements')
+      setActiveMeasurements([])
+      void refreshTelemetry()
+    } catch (error) {
+      instrument.showError(error instanceof Error ? error.message : 'Could not clear measurements')
+    }
+  }
 
   const sendMessage = async (value = draft) => {
     const message = value.trim()
@@ -300,7 +316,7 @@ function App() {
       </header>
 
       <div className="workspace">
-        {selectedDevice?.type === 'oscilloscope' ? <ScopeControls state={scopeState} mutate={mutateScope} pending={localPending || debouncePending} /> :
+        {selectedDevice?.type === 'oscilloscope' ? <ScopeControls state={scopeState} mutate={mutateScope} pending={localPending || debouncePending} measurements={activeMeasurements} onAddMeasurement={addMeasurement} onClearMeasurements={clearMeasurements} /> :
           <aside className="controls-sidebar auxiliary-sidebar">
             <section className="panel-shell auxiliary-overview">
               <div className="eyebrow">Selected instrument</div><h2>{selectedDevice?.model ?? 'No device selected'}</h2>
@@ -321,12 +337,15 @@ function App() {
               onSyncScope={() => { void instrument.reloadState(true).catch((error) => instrument.showError(error instanceof Error ? error.message : 'Scope sync failed')) }}
               setScreenshot={updateScreenshot} onSavePng={() => { void scopeApi.screenshot().then((result) => { if (result.data?.url) { updateScreenshot(result.data.url); void refreshTelemetry() } }).catch((error) => instrument.showError(error instanceof Error ? error.message : 'Screenshot save failed')) }} />
             <section className="metrics-section portal-metrics">
-              <div className="section-title"><div><div className="eyebrow">Most recent values</div><h2>Measurements</h2></div><span className="mono-label">CH1</span></div>
+              <div className="section-title"><div><div className="eyebrow">Active scope readouts</div><h2>Measurements</h2></div><span className="mono-label">{activeMeasurements.length} / 4</span></div>
               <div className="metric-grid">
-                {metrics.map(({ label, value, unit, icon: Icon }) => <div className="metric-card" key={label}>
-                  <div className="metric-label"><Icon size={13} /> {label}</div>
-                  <div className="metric-value">{value}<span>{unit}</span></div>
-                </div>)}
+                {Array.from({ length: 4 }, (_, index) => {
+                  const measurement = activeMeasurements[index]
+                  return <div className={`metric-card ${measurement ? '' : 'metric-empty'}`} key={measurement ? `${measurement.channel}:${measurement.quantity}` : `empty-${index}`}>
+                    <div className="metric-label">{measurement ? measurementLabel(measurement.quantity, measurement.channel) : 'No measurement'}</div>
+                    <div className="metric-value">{measurement ? formatMeasurementValue(measurement.value) : '—'}<span>{measurement?.unit ?? ''}</span></div>
+                  </div>
+                })}
               </div>
             </section>
 

@@ -153,7 +153,7 @@ export default function ScopeDisplay({ state, screenshot, screenshotTime, onExpa
     </div>
     <div className="scope-plot-frame">
       {mode === 'plot' ? <CanvasTrace state={state} waveform={waveform} pending={pending} /> : <button className="scope-mirror" disabled={imageState !== 'loaded'} onClick={onExpand}>
-        {screenshot && imageState !== 'error' ? <img src={screenshot} alt="" onLoad={() => setImageState('loaded')} onError={() => setImageState('error')} style={{ visibility: imageState === 'loaded' ? 'visible' : 'hidden' }} /> : null}
+        {screenshot && imageState !== 'error' ? <img className="scope-mirror-image block h-full w-full object-contain" src={screenshot} alt="" onLoad={() => setImageState('loaded')} onError={() => setImageState('error')} style={{ visibility: imageState === 'loaded' ? 'visible' : 'hidden' }} /> : null}
         {imageState !== 'loaded' && <div className="mirror-empty"><ImageIcon size={23} /><span>{imageState === 'error' ? 'Could not load scope display. Refresh to try again.' : connected ? 'Capturing the latest scope display…' : 'Waiting for an instrument connection.'}</span></div>}
       </button>}
     </div>

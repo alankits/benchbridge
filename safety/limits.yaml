@@ -2,7 +2,7 @@ scope:
   valid_channels: [1, 2, 3, 4]
   max_waveform_points: 1000
   min_waveform_points: 10
-  allowed_quantities: [vpp, vrms, frequency, mean, phase]
+  allowed_quantities: [vpp, vrms, frequency, period, mean, max, min, duty_cycle, rise_time, phase]
   min_timebase_s: 5.0e-9
   max_timebase_s: 50.0
   min_horizontal_position_s: -50.0

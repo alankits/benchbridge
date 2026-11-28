@@ -30,7 +30,7 @@ from drivers.factory import create_device_driver, get_scope, load_inventory
 from safety import SafetyRefusalError, SafetyValidator
 
 EXPECTED_TOOLS = {
-    "bench_status", "scope_measure", "scope_screenshot", "scope_waveform", "log_note",
+    "bench_status", "scope_measure", "scope_clear_measurements", "scope_screenshot", "scope_waveform", "log_note",
     "scope_autoscale", "scope_set_timebase", "scope_set_channel", "scope_set_trigger", "scope_wgen",
     "scope_acquire", "scope_default_setup", "scope_clear_display", "scope_set_horizontal_position",
     "scope_set_acquisition_type", "scope_set_trigger_sweep", "scope_force_trigger", "scope_math",
@@ -40,6 +40,7 @@ EXPECTED_TOOLS = {
 
 Channel = Annotated[int, Field(ge=1, le=4)]
 Slot = Annotated[int, Field(ge=0, le=9)]
+MeasurementQuantity = Literal["vpp", "vrms", "frequency", "period", "mean", "max", "min", "duty_cycle", "rise_time", "phase"]
 ChannelScale = Annotated[float | None, Field(ge=0.001, le=10.0)]
 ChannelOffset = Annotated[float | None, Field(ge=-40.0, le=40.0)]
 CursorX = Annotated[float | None, Field(ge=-50.0, le=20_000_000.0)]
@@ -53,7 +54,8 @@ Probe = Literal[1.0, 10.0, 100.0, 1000.0] | None
 def _initial_scope_state() -> dict[str, Any]:
     return {
         "channels": {i: {"enabled": True, "scale_v": 1.0, "offset_v": 0.0,
-                         "coupling": "DC", "probe": 10.0} for i in range(1, 5)},
+                         "coupling": "DC", "probe": 10.0, "bw_limit": False, "invert": False}
+                     for i in range(1, 5)},
         "timebase_s": 0.0002,
         "horizontal_position_s": 0.0,
         "trigger": {"source": 1, "level_v": 1.25, "slope": "POS", "sweep": "AUTO", "force_count": 0},
@@ -82,12 +84,13 @@ class BenchService:
     mcp: Any
     bench_status: Callable[[], dict[str, Any]]
     scope_measure: Callable[[int, str], dict[str, Any]]
+    scope_clear_measurements: Callable[[], dict[str, Any]]
     scope_screenshot: Callable[[], dict[str, Any]]
     scope_waveform: Callable[[int, int], dict[str, Any]]
     log_note: Callable[[str], dict[str, Any]]
     scope_autoscale: Callable[[], dict[str, Any]]
     scope_set_timebase: Callable[[float], dict[str, Any]]
-    scope_set_channel: Callable[[int, float | None, str | None, bool | None], dict[str, Any]]
+    scope_set_channel: Callable[..., dict[str, Any]]
     scope_set_trigger: Callable[[int, float, str, str | None], dict[str, Any]]
     scope_wgen: Callable[[bool, str, float, float, float], dict[str, Any]]
     scope_acquire: Callable[[str], dict[str, Any]]
@@ -189,7 +192,7 @@ def create_server(
                     channel = int(arguments["channel"])
                     shadow_state["channels"][channel].update({
                         key: value for key, value in result.items()
-                        if key in {"enabled", "scale_v", "offset_v", "coupling", "probe"}
+                        if key in {"enabled", "scale_v", "offset_v", "coupling", "probe", "bw_limit", "invert"}
                     })
                 elif tool == "scope_set_timebase": shadow_state["timebase_s"] = result["timebase_s"]
                 elif tool == "scope_set_trigger":
@@ -275,7 +278,7 @@ def create_server(
 
     @mcp.tool()
     def scope_measure(channel: int, quantity: str) -> dict[str, Any]:
-        """Measure a channel; quantity must be vpp, vrms, frequency, mean, or phase."""
+        """Query a supported voltage, time, frequency, or duty measurement on a channel."""
         def operation() -> dict[str, Any]:
             validator.validate_measure(channel, quantity)
             return scope.measure(channel, quantity)
@@ -298,6 +301,11 @@ def create_server(
             data = {key: response[key] for key in ("channel", "quantity", "value", "unit")}
             return {"status": "ok", "call_id": response["call_id"], "data": data}
         return response
+
+    @mcp.tool()
+    def scope_clear_measurements() -> dict[str, Any]:
+        """Clear displayed oscilloscope measurements."""
+        return record("scope_clear_measurements", {}, scope.clear_measurements)
 
     @mcp.tool()
     def scope_screenshot() -> dict[str, Any]:
@@ -364,16 +372,18 @@ def create_server(
         enabled: bool | None = None,
         offset_v: float | None = None,
         probe: float | None = None,
+        bw_limit: bool | None = None,
+        invert: bool | None = None,
     ) -> dict[str, Any]:
         """Set a channel; coupling must be DC or AC; scale uses configured V/div limits."""
         def operation() -> dict[str, Any]:
-            validator.validate_channel_config(channel, scale_v, coupling, enabled, offset_v, probe)
-            return scope.set_channel(channel, scale_v, coupling, enabled, offset_v, probe)
+            validator.validate_channel_config(channel, scale_v, coupling, enabled, offset_v, probe, bw_limit, invert)
+            return scope.set_channel(channel, scale_v, coupling, enabled, offset_v, probe, bw_limit, invert)
 
         return record(
             "scope_set_channel",
             {"channel": channel, "scale_v": scale_v, "coupling": coupling, "enabled": enabled,
-             "offset_v": offset_v, "probe": probe},
+             "offset_v": offset_v, "probe": probe, "bw_limit": bw_limit, "invert": invert},
             operation,
         )
 
@@ -581,7 +591,7 @@ def create_server(
     # Keep these references available for direct in-process calls and end-to-end tests.
     service = BenchService(
         backend, scope, validator, store, run_id, mcp,
-        bench_status, scope_measure, scope_screenshot, scope_waveform, log_note,
+        bench_status, scope_measure, scope_clear_measurements, scope_screenshot, scope_waveform, log_note,
         scope_autoscale, scope_set_timebase, scope_set_channel, scope_set_trigger, scope_wgen,
         scope_acquire, scope_default_setup, scope_clear_display, scope_set_horizontal_position,
         scope_set_acquisition_type, scope_set_trigger_sweep, scope_force_trigger, scope_math,
@@ -670,9 +680,14 @@ def create_api_proxy_server(api_url: str | None = None) -> Any:
         return forward("dmm_read", "GET", f"/api/v1/dmm/{encoded_id}/read", {})
 
     @mcp.tool()
-    def scope_measure(channel: Channel, quantity: Literal["vpp", "vrms", "frequency", "mean", "phase"]) -> dict[str, Any]:
+    def scope_measure(channel: Channel, quantity: MeasurementQuantity) -> dict[str, Any]:
         """Measure one channel using a supported quantity; invalid Keysight sentinel values are null."""
         return forward("scope_measure", "GET", "/api/v1/scope/measure", {}, {"channel": channel, "quantity": quantity})
+
+    @mcp.tool()
+    def scope_clear_measurements() -> dict[str, Any]:
+        """Clear all displayed scope measurements."""
+        return forward("scope_clear_measurements", "POST", "/api/v1/scope/measure/clear", {})
 
     @mcp.tool()
     def scope_screenshot() -> dict[str, Any]:
@@ -704,11 +719,13 @@ def create_api_proxy_server(api_url: str | None = None) -> Any:
         channel: Channel, scale_v: ChannelScale = None, coupling: Literal["DC", "AC"] | None = None,
         enabled: bool | None = None, offset_v: ChannelOffset = None,
         probe: Probe = None,
+        bw_limit: bool | None = None, invert: bool | None = None,
     ) -> dict[str, Any]:
         """Set channel enable, V/div scale, offset, coupling, or probe attenuation."""
         return forward("scope_set_channel", "POST", "/api/v1/scope/channel", {
             "channel": channel, "scale_v": scale_v, "coupling": coupling,
             "enabled": enabled, "offset_v": offset_v, "probe": probe,
+            "bw_limit": bw_limit, "invert": invert,
         })
 
     @mcp.tool()
