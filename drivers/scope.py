@@ -14,7 +14,14 @@ class ScopeDriver:
     def __init__(self, resource: str = "TCPIP::192.168.50.21::INSTR") -> None:
         self.resource: str = resource
         self.rm: Any = pyvisa.ResourceManager("@py")
-        self.inst: Any = self.rm.open_resource(resource)
+        try:
+            self.inst: Any = self.rm.open_resource(resource)
+        except Exception as exc:
+            try:
+                self.rm.close()
+            except Exception:
+                logging.exception("Failed to close VISA manager after scope connection failure")
+            raise ConnectionError(f"Could not open DSOX1204G VISA resource {resource!r}: {exc}") from exc
         self.inst.timeout = 20000
         self.inst.chunk_size = 1024 * 1024
         self._closed = False

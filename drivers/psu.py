@@ -9,7 +9,14 @@ class PowerSupplyDriver:
     def __init__(self, resource: str) -> None:
         self.resource = resource
         self.rm: Any = pyvisa.ResourceManager("@py")
-        self.inst: Any = self.rm.open_resource(resource)
+        try:
+            self.inst: Any = self.rm.open_resource(resource)
+        except Exception as exc:
+            try:
+                self.rm.close()
+            except Exception:
+                pass
+            raise ConnectionError(f"Could not open PSU VISA resource {resource!r}: {exc}") from exc
         self.inst.timeout = 10000
         self._closed = False
 

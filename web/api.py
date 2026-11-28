@@ -153,6 +153,7 @@ class Runtime:
         self.client: AsyncOpenAI | None = None
         self.tools: list[dict[str, Any]] = []
         self.status: dict[str, Any] = {}
+        self.start_error: str | None = None
         self.status_call_id: int | None = None
         self.session_context: dict[str, Any] = {}
         self.history: list[dict[str, Any]] = []
@@ -176,7 +177,8 @@ class Runtime:
         if source == "api":
             source = _request_source.get()
         if self.session is None:
-            raise HTTPException(status_code=503, detail="Bench service is not connected")
+            device = self.broker.for_device(str(arguments.get("device_id", self.broker.primary_device_id)))
+            raise HTTPException(status_code=503, detail=device.error or self.start_error or "Bench service is not connected")
         device_id = str(arguments.get("device_id", self.broker.primary_device_id))
         if name == "bench_devices":
             device_id = self.broker.primary_device_id
@@ -219,6 +221,10 @@ class Runtime:
                 state.clear()
                 state.update(data["state"])
                 state["channels"] = {int(key): value for key, value in state["channels"].items()}
+        elif name == "scope_read_state":
+            state.clear()
+            state.update(data["state"])
+            state["channels"] = {int(key): value for key, value in state["channels"].items()}
         elif name == "scope_default_setup":
             state.clear()
             state.update(data["state"])
@@ -287,14 +293,16 @@ class Runtime:
             )
             read_stream, write_stream = await self.stack.enter_async_context(stdio_client(params))
             self.session = await self.stack.enter_async_context(ClientSession(read_stream, write_stream))
-            await self.session.initialize()
-            discovered = (await self.session.list_tools()).tools
+            await asyncio.wait_for(self.session.initialize(), timeout=20)
+            discovered = (await asyncio.wait_for(self.session.list_tools(), timeout=20)).tools
             names = {tool.name for tool in discovered}
             if names != EXPECTED_TOOLS:
                 raise RuntimeError(f"Unexpected MCP tools from server: {sorted(names)}")
             self.tools = [mcp_tool_to_openai(tool) for tool in discovered]
             self.client = AsyncOpenAI(base_url=BASE_URL, api_key=API_KEY, max_retries=0)
-            status_payload = _tool_result_payload(await self.session.call_tool("bench_status", {}))
+            status_payload = _tool_result_payload(await asyncio.wait_for(
+                self.session.call_tool("bench_status", {}), timeout=25,
+            ))
             if not isinstance(status_payload, dict) or status_payload.get("status") != "ok":
                 raise RuntimeError(f"Could not read bench status: {status_payload}")
             self.status = status_payload
@@ -303,6 +311,8 @@ class Runtime:
                 self.broker.state = status_payload["state"]
                 channels = self.broker.state.get("channels", {})
                 self.broker.state["channels"] = {int(key): value for key, value in channels.items()}
+            if BACKEND == "hardware":
+                await self.scope_tool("scope_read_state", {}, "system")
             self.status_call_id = _tool_call_id(status_payload)
             self.session_context = {
                 "role": "system",
@@ -311,15 +321,33 @@ class Runtime:
             if self.status_call_id is not None:
                 self.executed_call_ids.add(self.status_call_id)
             self.history = [{"role": "system", "content": SYSTEM_PROMPT}, self.session_context]
-        except BaseException:
-            await self.close()
-            raise
+        except BaseException as exc:
+            self.start_error = f"{BACKEND} backend startup failed: {type(exc).__name__}: {exc}"
+            device = self.broker.for_device()
+            device.connected = False
+            device.error = self.start_error
+            logging.exception("BenchBridge %s backend startup failed", BACKEND)
+            try:
+                await self.close()
+            except Exception:
+                logging.exception("Failed to clean up after backend startup failure")
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            if BACKEND == "sim":
+                raise RuntimeError(self.start_error) from exc
 
     async def close(self) -> None:
-        if self.client is not None:
-            await self.client.close()
-        if self.stack is not None:
-            await self.stack.aclose()
+        try:
+            if self.client is not None:
+                await self.client.close()
+                self.client = None
+        finally:
+            try:
+                if self.stack is not None:
+                    await self.stack.aclose()
+                    self.stack = None
+            finally:
+                self.session = None
 
     async def chat(self, user_message: str) -> dict[str, Any]:
         if self.session is None or self.client is None:
@@ -524,7 +552,7 @@ app.mount("/screenshots", StaticFiles(directory=SCREENSHOT_DIR), name="screensho
 @app.get("/api/status")
 async def get_status() -> dict[str, Any]:
     if not runtime.status:
-        raise HTTPException(status_code=503, detail="Bench service is not connected")
+        raise HTTPException(status_code=503, detail=runtime.start_error or "Bench service is not connected")
     return {
         "backend": BACKEND,
         "model": MODEL,
@@ -545,23 +573,7 @@ async def get_devices() -> dict[str, Any]:
 @app.get("/api/v1/scope/state")
 async def scope_state(refresh: bool = Query(False)) -> dict[str, Any]:
     if refresh and BACKEND == "hardware":
-        device = runtime.broker.for_device()
-        async with device.lock:
-            driver = await asyncio.to_thread(create_device_driver, {
-                "device_id": device.device_id, "type": "oscilloscope", "enabled": True,
-                "visa_resource": device.resource,
-            }, BACKEND)
-            try:
-                state = await asyncio.to_thread(driver.read_state)
-            finally:
-                close = getattr(driver, "close", None)
-                if close is not None:
-                    await asyncio.to_thread(close, safe=False)
-            runtime.broker.state.clear()
-            runtime.broker.state.update(state)
-            runtime.broker.connected = True
-            device.error = None
-            await runtime.broadcast_state()
+        await runtime.scope_tool("scope_read_state", {}, "api")
     return runtime.broker.snapshot()
 
 

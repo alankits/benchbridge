@@ -6,9 +6,26 @@ from types import SimpleNamespace
 import httpx2
 from openai import RateLimitError
 
-from agent.run_agent import create_chat_completion_with_retry
-from server.mcp_server import create_server
+from agent.run_agent import EXPECTED_TOOLS as AGENT_EXPECTED_TOOLS, create_chat_completion_with_retry
+from server.mcp_server import EXPECTED_TOOLS as SERVER_EXPECTED_TOOLS, create_server
 import web.api as api
+
+
+def test_expected_mcp_tools_are_in_sync():
+    assert api.EXPECTED_TOOLS == AGENT_EXPECTED_TOOLS == SERVER_EXPECTED_TOOLS
+    assert "scope_clear_measurements" in SERVER_EXPECTED_TOOLS
+    assert "scope_read_state" in SERVER_EXPECTED_TOOLS
+
+
+def test_sim_scope_state_read_is_recorded_and_returns_full_state(tmp_path):
+    service = create_server(backend="sim", db_path=str(tmp_path / "state.db"))
+    try:
+        result = service.scope_read_state()
+        assert result["status"] == "ok"
+        assert set(result["state"]["channels"]) == {1, 2, 3, 4}
+        assert result["state"]["channels"][1]["enabled"] is True
+    finally:
+        service.close()
 
 
 def rate_limit_error():

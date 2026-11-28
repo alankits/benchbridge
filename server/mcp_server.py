@@ -30,7 +30,7 @@ from drivers.factory import create_device_driver, get_scope, load_inventory
 from safety import SafetyRefusalError, SafetyValidator
 
 EXPECTED_TOOLS = {
-    "bench_status", "scope_measure", "scope_clear_measurements", "scope_screenshot", "scope_waveform", "log_note",
+    "bench_status", "scope_read_state", "scope_measure", "scope_clear_measurements", "scope_screenshot", "scope_waveform", "log_note",
     "scope_autoscale", "scope_set_timebase", "scope_set_channel", "scope_set_trigger", "scope_wgen",
     "scope_acquire", "scope_default_setup", "scope_clear_display", "scope_set_horizontal_position",
     "scope_set_acquisition_type", "scope_set_trigger_sweep", "scope_force_trigger", "scope_math",
@@ -83,6 +83,7 @@ class BenchService:
     run_id: int
     mcp: Any
     bench_status: Callable[[], dict[str, Any]]
+    scope_read_state: Callable[[], dict[str, Any]]
     scope_measure: Callable[[int, str], dict[str, Any]]
     scope_clear_measurements: Callable[[], dict[str, Any]]
     scope_screenshot: Callable[[], dict[str, Any]]
@@ -194,6 +195,9 @@ def create_server(
                         key: value for key, value in result.items()
                         if key in {"enabled", "scale_v", "offset_v", "coupling", "probe", "bw_limit", "invert"}
                     })
+                elif tool == "scope_read_state":
+                    shadow_state.clear()
+                    shadow_state.update(result["state"])
                 elif tool == "scope_set_timebase": shadow_state["timebase_s"] = result["timebase_s"]
                 elif tool == "scope_set_trigger":
                     shadow_state["trigger"].update({"source": result["channel"], "level_v": result["level_v"],
@@ -275,6 +279,11 @@ def create_server(
             "limits": validator.get_limits(),
             "state": shadow_state,
         })
+
+    @mcp.tool()
+    def scope_read_state() -> dict[str, Any]:
+        """Read the live scope controls and acquisition state from the instrument."""
+        return record("scope_read_state", {}, lambda: {"state": scope.read_state()})
 
     @mcp.tool()
     def scope_measure(channel: int, quantity: str) -> dict[str, Any]:
@@ -591,7 +600,7 @@ def create_server(
     # Keep these references available for direct in-process calls and end-to-end tests.
     service = BenchService(
         backend, scope, validator, store, run_id, mcp,
-        bench_status, scope_measure, scope_clear_measurements, scope_screenshot, scope_waveform, log_note,
+        bench_status, scope_read_state, scope_measure, scope_clear_measurements, scope_screenshot, scope_waveform, log_note,
         scope_autoscale, scope_set_timebase, scope_set_channel, scope_set_trigger, scope_wgen,
         scope_acquire, scope_default_setup, scope_clear_display, scope_set_horizontal_position,
         scope_set_acquisition_type, scope_set_trigger_sweep, scope_force_trigger, scope_math,
@@ -641,6 +650,11 @@ def create_api_proxy_server(api_url: str | None = None) -> Any:
     def bench_status() -> dict[str, Any]:
         """Read BenchBridge connection status, current shadow state, and safety limits."""
         return forward("bench_status", "GET", "/api/v1/scope/bench-status", {})
+
+    @mcp.tool()
+    def scope_read_state() -> dict[str, Any]:
+        """Refresh the shared scope shadow state from the live instrument."""
+        return forward("scope_read_state", "GET", "/api/v1/scope/state", {}, {"refresh": True})
 
     @mcp.tool()
     def bench_devices() -> dict[str, Any]:
