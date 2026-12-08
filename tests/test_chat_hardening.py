@@ -583,3 +583,34 @@ def test_model_imitation_of_change_summary_is_removed(monkeypatch, tmp_path):
     )
     assert "Changes applied" not in result["reply"]
     assert "1 ms/div" in result["reply"]
+
+
+def test_scope_channel_on_off_requests_are_parsed_from_natural_phrasing():
+    cases = {
+        "turn on ch3 of the scope": {3: True},
+        "switch on channel 3 on the oscilloscope": {3: True},
+        "scope CH3 on": {3: True},
+        "turn on CH3 and CH4": {3: True, 4: True},
+        "turn on CH3 and turn off CH4": {3: True, 4: False},
+        "activate scope ch 3": {3: True},
+        "Turn off CH3": {3: False},
+        "measure Vpp on CH1": {},
+        "rising-edge trigger on CH1 at 0.5 V": {},
+        "Turn on the function generator channel 1 output": {},
+    }
+    for prompt, expected in cases.items():
+        assert api._requested_channel_states(prompt) == expected, prompt
+
+
+def test_turn_on_ch3_is_applied_even_when_the_model_omits_or_flips_enabled(monkeypatch, tmp_path):
+    for model_args in ({"channel": 3}, {"channel": 3, "enabled": False}):
+        result, _service = _run_chat(monkeypatch, tmp_path, "switch on CH3 of the scope",
+                                     [[("scope_set_channel", model_args)]])
+        calls = [call for call in result["tool_calls"] if call["tool"] == "scope_set_channel"]
+        assert calls and calls[0]["status"] == "ok" and calls[0]["args"]["enabled"] is True, (model_args, calls)
+
+
+def test_turn_on_ch3_is_carried_out_when_the_model_does_nothing(monkeypatch, tmp_path):
+    result, _service = _run_chat(monkeypatch, tmp_path, "turn on CH3 of the scope", [[("bench_devices", {})], ""])
+    calls = [call for call in result["tool_calls"] if call["tool"] == "scope_set_channel"]
+    assert calls and calls[-1]["args"] == {"channel": 3, "enabled": True} and calls[-1]["status"] == "ok"

@@ -376,6 +376,46 @@ def _requested_scope_trigger(message: str) -> dict[str, Any]:
     return {}
 
 
+_CHANNEL_MENTION = re.compile(r"\b(?:ch|channel)\s*([1-4])\b")
+_STATE_BEFORE = re.compile(
+    r"\b(?:(?:turn|switch|power|put)\s+(on|off)|(enable|activate|show|display|unhide|disable|deactivate|hide))\s+"
+    r"(?:the\s+)?(?:(?:scope|oscilloscope)(?:'s)?\s+)?$"
+)
+_STATE_AROUND = re.compile(r"\b(?:turn|switch|set|put)\s+(?:the\s+)?$")
+_STATE_AFTER = re.compile(r"^\s*(?:(?:of|on)\s+the\s+(?:scope|oscilloscope)\s+)?(?:to\s+)?(on|off|enabled?|disabled?)\b")
+_ON_WORDS = {"on", "enable", "enabled", "activate", "show", "display", "unhide"}
+
+
+def _requested_channel_states(message: str) -> dict[int, bool]:
+    """Explicit scope channel on/off requests: 'turn on CH3', 'CH3 off', 'enable channel 2 and 4'.
+
+    Only wording attached to a channel counts, so 'measure Vpp on CH1' or
+    'trigger on CH1' is not a request to turn CH1 on; function-generator
+    channels are excluded because only scope clauses are read.
+    """
+    states: dict[int, bool] = {}
+    for clause, _actionable in _device_clauses(message.lower(), "scope"):
+        previous_end, previous_state = None, None
+        for match in _CHANNEL_MENTION.finditer(clause):
+            channel = int(match.group(1))
+            before, after = clause[:match.start()], clause[match.end():]
+            state = None
+            found = _STATE_BEFORE.search(before)
+            if found:
+                state = (found.group(1) or found.group(2)) in _ON_WORDS
+            else:
+                found_after = _STATE_AFTER.match(after)
+                if found_after and (_STATE_AROUND.search(before) or not re.search(r"\b(?:measure|read|trigger)\b", before[-25:])):
+                    state = found_after.group(1).startswith("on") or found_after.group(1).startswith("enable")
+            if state is None and previous_state is not None and previous_end is not None \
+                    and re.fullmatch(r"\s*(?:and|&|or)?\s*", clause[previous_end:match.start()]):
+                state = previous_state  # "turn on CH3 and CH4"
+            if state is not None:
+                states[channel] = state
+            previous_end, previous_state = match.end(), state
+    return states
+
+
 def _requested_channel_couplings(message: str) -> dict[int, str]:
     """Explicit 'CH1 ... DC coupling' requests."""
     couplings: dict[int, str] = {}
@@ -449,6 +489,10 @@ def _missing_requested_calls(message: str, calls: list[dict[str, Any]],
     if trigger and "channel" in trigger and "level_v" in trigger and not _ok_calls(calls, "scope_set_trigger"):
         add("scope_set_trigger", {"channel": trigger["channel"], "level_v": trigger["level_v"],
                                   "slope": trigger.get("slope", "POS")})
+    for channel, enabled in _requested_channel_states(message).items():
+        if not any(int(call["args"].get("channel", 0)) == channel and call["args"].get("enabled") is enabled
+                   for call in _ok_calls(calls, "scope_set_channel")):
+            add("scope_set_channel", {"channel": channel, "enabled": enabled})
     for channel, coupling in _requested_channel_couplings(message).items():
         channel_calls = [call for call in _ok_calls(calls, "scope_set_channel")
                          if int(call["args"].get("channel", 0)) == channel]
@@ -697,6 +741,11 @@ def _user_authorized_control(tool: str, arguments: dict[str, Any], message: str)
     # clause. Scope settings also need their own setting word or value
     # ("timebase"/"2 ms", "trigger", "CH1 ... V/div", ...). Questions never
     # authorize a change.
+    if tool == "scope_set_channel":
+        channel_states = _requested_channel_states(text)
+        channel = arguments.get("channel")
+        if channel is not None and int(channel) in channel_states:
+            return True
     setting = _SCOPE_SETTING_WORDS.get(tool)
     value = _SETTING_VALUE_PATTERNS.get(tool)
     for clause, actionable in device_clauses:
@@ -1165,6 +1214,7 @@ class Runtime:
             requested_timebase_s = _requested_scope_timebase_s(user_message)
             requested_channel_scales_v = _requested_scope_channel_scales_v(user_message)
             requested_couplings = _requested_channel_couplings(user_message)
+            requested_channel_states = _requested_channel_states(user_message)
             requested_trigger = _requested_scope_trigger(user_message)
             requested_dmm = _requested_dmm_settings(user_message)
             request_tools = _tools_for_chat_prompt(self.tools, user_message)
@@ -1476,6 +1526,10 @@ class Runtime:
                             requested_coupling = requested_couplings.get(int(args.get("channel", 0)))
                             if requested_coupling is not None:
                                 args["coupling"] = requested_coupling
+                            requested_state = requested_channel_states.get(int(args.get("channel", 0)))
+                            if requested_state is not None:
+                                # "Turn on CH3": the model sometimes omits or flips enabled.
+                                args["enabled"] = requested_state
                         if name == "scope_set_trigger" and requested_trigger:
                             args.update(requested_trigger)
                         if name == "dmm_configure":
