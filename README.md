@@ -1,71 +1,55 @@
 # BenchBridge
 
-BenchBridge is a web-based Keysight bench control portal. The DSOX1204G oscilloscope remains the primary instrument, with inventory-driven support for a DC power supply and digital multimeter. FastAPI routes commands through an independent per-device broker lock, safety validation, shadow state, and SQLite audit logging.
+BenchBridge lets people and AI agents operate a real electronics bench safely. Four networked Keysight instruments — an oscilloscope, a DC power supply, a function generator, and a digital multimeter — are controlled from a web portal, from a chat agent, or from any MCP client. Every command passes through the same server, which checks it against limits and interlocks, executes it, reads the result back from the instrument, and records it in an audit database. The agent never sends raw SCPI and has no tool that can change the limits.
 
-The repository also contains a chat agent connected through the MCP SDK and an OpenCode MCP harness that forwards external tool calls to the running FastAPI broker.
+The same code runs on the real instruments or on a built-in simulator, so you can develop and demonstrate without hardware.
+
+## Instruments
+
+| `device_id` | Instrument | Role | Default address |
+| --- | --- | --- | --- |
+| `scope` (primary) | Keysight DSOX1204G oscilloscope, 4 channels, built-in "Gen Out" generator | Waveform capture, measurements, screenshots | `TCPIP::192.168.50.21::INSTR` |
+| `psu` | Keysight E36103B DC power supply | DC stimulus with OVP/OCP | `TCPIP::192.168.50.22::INSTR` |
+| `fgen` | Keysight 33522B function generator, 2 channels | AC stimulus | `TCPIP::192.168.50.23::INSTR` |
+| `dmm` | Keysight 34461A digital multimeter | DC volts and 2-wire resistance | `TCPIP::192.168.50.24::INSTR` |
+
+The instruments accept commands without a password, so keep them on an isolated network that only the bench PC can reach (for example the PC on `192.168.50.10`, no gateway). Addresses live in `docs/inventory.yaml`.
 
 ## Architecture
 
 ```text
-+---------------------+          +----------------------+
-| React Portal        |          | OpenCode Harness     |
-| Virtual Front Panel |          | stdio MCP proxy      |
-+----------+----------+          +----------+-----------+
-           |                                |
-           +---------------+----------------+
-                           v
-                +------------------------+
-                | FastAPI REST +         |
-                | WebSockets (/ws/scope) |
-                +-----------+------------+
-                            |
-                            v
-                +------------------------+
-                | Instrument Registry    |
-                | docs/inventory.yaml    |
-                +-----------+------------+
-                            |
-                            v
-                +------------------------+
-                | Instrument Broker      |
-                | Independent lock/state |
-                | Per-device safety      |
-                | SQLite audit + device_id|
-                +-----------+------------+
-          +-----------------+-----------------+
-          |                 |                 |
-          v                 v                 v
-   +-------------+   +-------------+   +-------------+
-   | Scope       |   | PSU         |   | DMM         |
-   | PyVISA/Sim  |   | PyVISA/Sim  |   | PyVISA/Sim  |
-   +------+------+   +------+------+   +------+------+
-          |                 |                 |
-          v                 v                 v
-       DSOX1204G        E36103B           34461A
+ React portal (:5173)        Chat (/api/chat)          OpenCode / MCP clients
+ virtual front panels        LLM via MCP tools         stdio MCP proxy
+          \                         |                          /
+           +------------- FastAPI REST + WebSocket (:8000) ---+
+                                    |
+                 Chat bridge safeguards (authorization, unit and value
+                 checks, step completion, grounded replies)
+                                    |
+                 MCP tool server (server/mcp_server.py)
+                 safety validation (safety/limits.yaml) + interlocks
+                                    |
+                 Instrument broker: one lock and shadow state per device
+                 SQLite audit: runs, calls, measurements, artifacts
+                                    |
+        +--------------+------------+------------+--------------+
+        | Scope        | PSU        | FGEN       | DMM          |
+        | PyVISA / Sim | PyVISA/Sim | PyVISA/Sim | PyVISA / Sim |
+        +--------------+------------+------------+--------------+
+         DSOX1204G      E36103B      33522B       34461A
 ```
 
-The chat agent and OpenCode MCP proxy use the same FastAPI broker as the portal. The stdio MCP process forwards to FastAPI and never opens a second VISA session.
-
-## Technology
-
-- Python 3.14, FastAPI, Uvicorn, Pydantic 2, PyVISA, PyVISA-py, NumPy, and Matplotlib
-- SQLite for call, measurement, and artifact audit records
-- MCP Python SDK and the OpenAI Python SDK's `AsyncOpenAI` client for agent tool access
-- React 18, TypeScript 5.6, Vite 5, Tailwind CSS 4, and React state hooks
-- `safety/limits.yaml` for instrument command bounds and allowed values
+The portal, the chat agent, and OpenCode all share one FastAPI process and one VISA session per instrument. The OpenCode MCP process forwards tool calls to FastAPI and never opens its own instrument connection.
 
 ## Quick start
 
 ### Requirements
 
-- Python 3.14
-- Node.js and npm
-- For chat, a reachable OpenAI-compatible API. The example defaults to local Ollama at `http://localhost:11434/v1`.
-- For hardware mode, a DSOX1204G reachable over LAN and a valid VISA resource address
+- Linux, Python 3.14, Node.js and npm
+- For chat: an OpenAI-compatible endpoint. The default is local [Ollama](https://ollama.com) at `http://localhost:11434/v1`.
+- For hardware mode: the instruments reachable over LAN
 
 ### Install
-
-From the repository root:
 
 ```bash
 python3.14 -m venv .venv
@@ -73,138 +57,190 @@ source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 cp .env.example .env
-cd web/frontend
-npm install
-cd ../..
+(cd web/frontend && npm install)
 ```
 
-Edit `.env` if you need a different chat endpoint, model, or VISA address. `.env.example` contains safe placeholders only. `VISA_RESOURCE` uses the PyVISA LAN form, for example `TCPIP::<scope-ip>::INSTR`; replace `<scope-ip>` with the address configured on your scope.
+Edit `.env` to choose the chat model and endpoint. The instrument addresses come from `docs/inventory.yaml`; the VISA overrides in `.env` are commented out by default.
 
-### Run in simulator mode
-
-The simulator requires no attached instrument. From the repository root:
+### Run
 
 ```bash
-./web/start.sh sim
+./web/start.sh sim        # simulator, no instruments needed
+./web/start.sh hardware   # real instruments
 ```
 
-The script starts FastAPI on port `8000` and Vite on port `5173`. Open <http://localhost:5173>. The Vite development server proxies `/api` and `/ws` requests to FastAPI.
+Open **<http://localhost:5173>**. From another machine on the same network use `http://<bench-pc-ip>:5173`. The script starts FastAPI on port 8000 and Vite on port 5173 (Vite proxies `/api` and `/ws` to FastAPI).
 
-### Run with a live DSOX1204G
+Stop with **Ctrl+C**: the script stops the API and the whole frontend process tree. The frontend uses `--strictPort`, so if port 5173 is already taken the start fails loudly instead of moving to another port. If that happens, an old BenchBridge is still running; stop it first.
 
-Set the correct LAN resource in `.env`, then run:
+To run the two processes separately:
 
 ```bash
-./web/start.sh hardware
+BENCH_BACKEND=hardware ./.venv/bin/python -m uvicorn web.api:app --host 0.0.0.0 --port 8000
+cd web/frontend && npm run dev -- --host 0.0.0.0 --strictPort
 ```
 
-The launcher argument selects the backend and takes precedence over `BENCH_BACKEND` in `.env`. Hardware mode requires a working VISA backend and network access from the host to the oscilloscope. Use `./web/start.sh sim` to switch back to the simulator.
+## Safety model
 
-### Run services separately
+Safety is enforced by the server, not by the prompt. A request outside the limits is **refused, never silently clamped**, and the refusal text states the limit.
 
-For development workflows that start each process independently:
+**Limits** (`safety/limits.yaml`, read at start; no tool can change them):
 
-```bash
-BENCH_BACKEND=sim ./.venv/bin/python -m uvicorn web.api:app --host 0.0.0.0 --port 8000
-```
+| Instrument | Limits |
+| --- | --- |
+| PSU | 0–12 V, 0–1 A current limit, OVP 0.1–12 V |
+| FGEN | SIN, SQU, RAMP, PULS, NOIS, DC; 0.1 Hz–20 MHz; 0.02–5 Vpp; offset ±2.5 V; load 50 Ω or High-Z |
+| Scope Gen Out | SIN, SQU, RAMP, DC; 0.1 Hz–20 MHz; 0.02–5 Vpp; offset ±2.5 V |
+| Scope | Channels 1–4; V/div from 500 µV × probe to 10 V (probe-aware); timebase 5 ns–50 s/div; offset and trigger ±40 V |
+| DMM | DC volts and 2-wire resistance only. No current mode — keep the 3 A and 10 A jacks empty. |
 
-In another terminal:
+**Interlocks**
 
-```bash
-cd web/frontend
-npm run dev -- --host 0.0.0.0
-```
+- The DMM in resistance mode and any enabled source (PSU, FGEN, scope Gen Out) cannot coexist, in either order.
+- The PSU output can only be enabled while its overvoltage protection is on.
+- `bench.allow_simultaneous_sources` sets whether several sources may be on at once. It is `true` on this bench because each source drives a separate port; set it to `false` for a shared bus.
 
-Change `BENCH_BACKEND` to `hardware` for the live scope. The API reads `.env` at startup; environment variables already exported by the process take precedence.
+When the portal refuses an action because of an interlock, the message has a one-click remedy next to it: **Switch DMM to DCV**, **Turn OVP on**, or **Turn all source outputs off**. The **Issues & Interlocks** panel shows the active rules and any conflicts.
+
+**Audit.** Every call — from the portal, the chat agent, or OpenCode — is stored in `data/bench.db` with its arguments, result or refusal reason, duration, device, and source. Measurements and screenshots (with a SHA-256 hash) are stored with the call that produced them. The **Audit Log** drawer in the portal shows the recent calls.
+
+## Using the portal
+
+Choose an instrument in the **Instrument** menu at the top.
+
+- **Scope:** run/stop/single, auto scale, default setup, timebase and position, trigger source/edge/level/force, per-channel V/div, on/off, offset, coupling, probe, BW limit and invert, acquisition mode, up to four measurements, cursors, math and FFT, save/recall setup slots, Gen Out, a live waveform plot, and a mirror of the scope screen.
+- **PSU:** voltage and current setpoints, output on/off, measure, OVP and OCP, clear a protection trip.
+- **FGEN:** per channel — waveform, frequency, amplitude, offset, phase, duty cycle or symmetry, load, output on/off.
+- **DMM:** DCV or resistance, range, NPLC, trigger mode, auto zero, null; single or continuous readings. An over-range reading shows **OVERLOAD**.
+
+**Typing exact values.** Click the readout under any knob (frequency, amplitude, offset, phase, timebase, trigger level, PSU setpoints) to type a value. SI prefixes are accepted: `12.5k`, `1M`, `500m`, `2u`, `1e-3`. Enter applies, Esc cancels; an out-of-range value is marked red and not sent.
+
+## Using the chat agent
+
+Open **Bench Chat** in the portal and describe what you want. For example:
+
+- `Set the scope CH1 to 500 mV/div and the timebase to 1 ms/div.`
+- `Turn on CH3 of the scope.`
+- `Configure the function generator channel 1 for a 2 kHz, 200 mVpp sine and turn its output on.`
+- `Measure DC voltage with the DMM.`
+- `Set the PSU to 3.3 V with a 250 mA limit, keep the output off, and measure CH1 frequency and Vpp on the scope.`
+
+How the agent behaves:
+
+- **Only requested changes happen.** A setting is changed only when the prompt names the instrument and asks for the change — with a verb ("set", "turn on") or a target value ("timebase 1 ms", "DMM to DC voltage"). Questions ("What is the timebase?") and unrequested tool calls are blocked and listed in the reply. A short follow-up such as "now change it to 2 ms" applies to the instrument in your previous message.
+- **Your numbers win.** Values typed in the prompt are applied exactly, even if the model mis-scales them (for example `200 mVpp` sent as 200 V). After a safety refusal the agent cannot substitute a different value, and it cannot turn off OVP or OCP unless you ask.
+- **Requested steps get done.** If the model stops early, the bridge carries out the explicit, exactly-specified parts it skipped, through the same safety checks.
+- **Replies are grounded.** Each reply ends with the changes applied, the readings taken, and any refusals, each with its `[call_id: N]` from the audit database. The citation check rejects numbers that have no call behind them.
+
+Model choice: a small local model such as `qwen2.5:3b` works because of these safeguards, but its wording can be odd. `qwen3:8b` or a hosted model gives better explanations. Set `LLM_MODEL` in `.env`.
 
 ## Configuration
 
 | Variable | Purpose | Default |
 | --- | --- | --- |
-| `BENCH_BACKEND` | `sim` or `hardware` for direct API startup | `sim` |
-| `BENCH_INVENTORY_PATH` | Instrument registry YAML | `docs/inventory.yaml` |
-| `VISA_RESOURCE` | Optional PyVISA override for the primary scope | Inventory resource |
-| `PSU_VISA_RESOURCE` | Optional PSU PyVISA override | Inventory resource |
-| `DMM_VISA_RESOURCE` | Optional DMM PyVISA override | Inventory resource |
-| `BENCH_DB_PATH` | SQLite database file | `data/bench.db` |
-| `LLM_BASE_URL` | OpenAI-compatible chat API URL | `http://localhost:11434/v1` |
-| `LLM_API_KEY` | API token for that endpoint | `ollama` for local Ollama |
-| `LLM_MODEL` | Chat model identifier | `qwen3:8b` |
-| `LLM_TEMPERATURE` | Agent sampling temperature | `0.1` |
-| `LLM_THINK` | Optional provider reasoning flag | `false` |
-| `LLM_KEEP_ALIVE` | Optional provider model keep-alive setting | `15m` |
+| `BENCH_BACKEND` | `sim` or `hardware` (the `start.sh` argument overrides it) | `sim` |
+| `BENCH_INVENTORY_PATH` | Instrument registry | `docs/inventory.yaml` |
+| `VISA_RESOURCE` | Override the scope address | from inventory |
+| `PSU_VISA_RESOURCE` | Override the PSU address | from inventory |
+| `FGEN_VISA_RESOURCE` | Override the function generator address | from inventory |
+| `DMM_VISA_RESOURCE` | Override the DMM address | from inventory |
+| `BENCH_DB_PATH` | SQLite audit database | `data/bench.db` |
+| `BENCH_SCREENSHOT_DIR` | Screenshot folder for a stand-alone MCP server | `data/screenshots` |
+| `LLM_BASE_URL` | OpenAI-compatible endpoint | `http://localhost:11434/v1` |
+| `LLM_API_KEY` | API key for that endpoint | `ollama` |
+| `LLM_MODEL` | Chat model | `qwen3:8b` |
+| `LLM_TEMPERATURE` | Sampling temperature | `0.1` |
+| `LLM_THINK` | Provider reasoning flag | `false` |
+| `LLM_KEEP_ALIVE` | Provider keep-alive | `15m` |
+| `LLM_REQUEST_TIMEOUT_SECONDS` | Timeout for one model request | `60` |
+| `LLM_CHAT_TIMEOUT_SECONDS` | Time limit for one chat turn | `150` |
+| `BENCHBRIDGE_API_URL` | API used by the OpenCode MCP proxy | `http://127.0.0.1:8000` |
 
-`web/start.sh` chooses the backend from its first argument (`sim` by default), then exports it for FastAPI and the MCP child process. The `.env` `BENCH_BACKEND` value applies when starting the API directly.
+Variables already exported in the shell take precedence over `.env`.
 
-## API and features
+## API
 
-The REST scope API is under `/api/v1/scope/`:
+All routes are served by FastAPI on port 8000 (and proxied by Vite under the same paths).
 
-- `GET /state`, `GET /measure`, `GET /cursors`, and `GET /waveform`
-- `POST /channel`, `/timebase`, `/horizontal`, `/trigger`, `/trigger/sweep`, and `/trigger/force`
-- `POST /acquire`, `/default`, `/display/clear`, `/math`, `/fft`, `/cursors`, `/setup/slot`, and `/wgen`
-- `POST /screenshot` captures a display image and returns its same-origin `/screenshots/...` URL
-- WebSocket `/ws/scope` publishes `state_patch` events to portal clients
+| Area | Routes |
+| --- | --- |
+| Bench | `GET /api/status`, `GET /api/v1/devices`, `GET /api/v1/safety/guide`, `GET /api/telemetry` |
+| Scope read | `GET /api/v1/scope/state[?refresh=true]`, `/bench-status`, `/measure?channel=&quantity=`, `/waveform?channel=&points=`, `/cursors`, `/screen/live` |
+| Scope write | `POST /api/v1/scope/channel`, `/channel/{n}`, `/timebase`, `/horizontal`, `/trigger`, `/trigger/sweep`, `/trigger/force`, `/acquire`, `/default`, `/display/clear`, `/math`, `/fft`, `/cursors`, `/setup/slot`, `/wgen`, `/measure/clear`, `/screenshot`, `/note` |
+| PSU | `POST /api/v1/psu/{id}/configure`, `/output`, `/protection`, `/clear-error`; `GET /measure`, `/state` |
+| FGEN | `POST /api/v1/fgen/{id}/configure`, `/output`; `GET /state?channel=` |
+| DMM | `POST /api/v1/dmm/{id}/configure`; `GET /read`, `/state` |
+| Chat | `POST /api/chat`, `POST /api/reset` |
+| Live updates | WebSocket `/ws/scope` (`state_patch` events with all device snapshots) |
 
-Multi-instrument routes include `GET /api/v1/devices`, `POST /api/v1/psu/{device_id}/configure`, `/output`, `GET /api/v1/psu/{device_id}/measure`, `POST /api/v1/dmm/{device_id}/configure`, and `GET /api/v1/dmm/{device_id}/read`. Device state patches include registry snapshots while retaining the existing scope `state` field.
+A refused request returns HTTP 400 with the reason, an unknown device returns 404, and an instrument communication failure returns 502.
 
-Existing endpoints remain available: `/api/status`, `/api/telemetry`, `/api/chat`, `/api/reset`, and `/screenshots/...`.
+## OpenCode harness
 
-The portal includes channel, timebase, trigger, acquisition, math/FFT, cursor, and function-generator controls; a live waveform plot and screenshot mirror; measurements; chat; and the SQLite-backed audit view. Instrument writes are validated against `safety/limits.yaml` and serialized by the broker.
-
-## Instrument Inventory and Safety
-
-`docs/inventory.yaml` is the instrument registry. Each `devices` entry has a unique `device_id`, `type`, `model`, `visa_resource`, `enabled`, and `safety.profile`. `primary_device_id` stays set to `scope`, preserving the DSOX1204G as the default console. The shipped entries configure `scope`, `psu` (Keysight E36103B), and `dmm` (Keysight 34461A). Add instruments by appending an entry and implementing a matching driver adapter in `drivers/` and simulator in `sim/`.
-
-Safety profiles live in `safety/limits.yaml` under `scope` and `devices`. The PSU profile caps voltage at 12 V and current at 1 A; the DMM profile allows DCV, ACV, DCI, and resistance with conservative readback caps. An inventory entry can select a profile or provide tighter per-device safety bounds. Set `enabled: false` to keep a configured device visible while making its tools unavailable.
-
-Inventory VISA resources are defaults. `.env` may override them using `VISA_RESOURCE`, `PSU_VISA_RESOURCE`, and `DMM_VISA_RESOURCE`. Set `BENCH_INVENTORY_PATH` to select a different inventory YAML file.
-
-## Validation
-
-From the repository root:
+The OpenCode MCP process is a proxy to the running API, so OpenCode and the portal share one hardware connection and the same safety checks; its calls are audited with source `opencode`.
 
 ```bash
-./.venv/bin/pytest -q
-```
-
-Build the frontend:
-
-```bash
-cd web/frontend
-npm run build
-```
-
-## OpenCode Harness
-
-The OpenCode MCP process is an HTTP proxy. It does not create a PyVISA driver; each tool request goes to the already-running FastAPI service with `X-BenchBridge-Source: opencode`. The API applies the normal safety checks, broker lock, SQLite audit source, shadow state update, and WebSocket broadcast. OpenCode and the React portal therefore share one hardware connection.
-
-Start BenchBridge in simulator mode (or use `hardware` for the live DSOX1204G):
-
-```bash
-./web/start.sh sim
-```
-
-In another terminal at the repository root, OpenCode reads the project `opencode.json` and starts the MCP proxy:
-
-```bash
+./web/start.sh hardware          # or sim
 opencode mcp list
-opencode run "Use the benchbridge tools to set CH1 to 500 mV/div, set the timebase to 1 ms/div, and report the resulting scope state."
+opencode run "Use the benchbridge tools to set CH1 to 500 mV/div and report the scope state."
 ```
 
-Watch the React portal at <http://localhost:5173>; the controls should update as calls complete. To control the physical scope, start the first terminal with `./web/start.sh hardware` and set `VISA_RESOURCE` in `.env`. `BENCHBRIDGE_API_URL` defaults to `http://127.0.0.1:8000` in the project OpenCode configuration. See [OpenCode MCP server configuration](https://opencode.ai/docs/mcp-servers/) for local stdio server configuration details.
+The project `opencode.json` uses absolute paths to `.venv/bin/python` and `server/mcp_server.py`. On another machine, copy `opencode.example.json` to `opencode.json` and correct the paths.
 
-The repository configuration uses `.venv/bin/python` and `server/mcp_server.py`. Create `.venv` and install the project dependencies before starting OpenCode.
+## Testing
 
-## Roadmap
+```bash
+./.venv/bin/pytest -q --ignore=tests/test_scope_hw.py   # simulator and unit tests
+(cd web/frontend && npm run build)                       # type-check and build the portal
+```
 
-| Phase | Scope | Status |
-| --- | --- | --- |
-| 1 | Backend engine, simulator, broker, safety, and audit foundation | Complete |
-| 2 | Interactive React instrument portal | Complete |
-| 3 | REST/WebSocket frontend-backend integration | Complete |
-| 4 | Expanded agent workflows and operator automation | Complete |
-| 5 | OpenCode Harness integration | Complete |
-| 6 | Multi-instrument bench, device-aware audit, and final polish | Complete |
+`tests/test_scope_hw.py` needs the real oscilloscope. `tests/test_chat_hardening.py` covers the chat safeguards: authorization, unit correction, value enforcement, interlocks, duplicate suppression, and grounded replies.
 
-The current registry includes the DSOX1204G, E36103B PSU, and 34461A DMM. The Keysight 33522B external function generator remains a future instrument adapter.
+## Project layout
+
+```text
+agent/      chat agent loop, system prompt, citation checks
+data/       SQLite audit store (bench.db), screenshots, plots
+docs/       instrument inventory
+drivers/    SCPI drivers (scope, psu, fgen, dmm), broker, factory
+safety/     limits.yaml, validator, unit parsing
+server/     MCP tool server and OpenCode API proxy
+sim/        simulated instruments with the same interface as the drivers
+tests/      unit, integration, safety and chat tests
+web/        FastAPI app (api.py), React portal (frontend/), start.sh
+```
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+| --- | --- |
+| A source output will not turn on: "DMM is configured for resistance" | Interlock. Click **Switch DMM to DCV**, then retry. |
+| PSU output will not turn on: "overvoltage protection must be enabled" | Click **Turn OVP on** (or enable OVP and Apply Protection). |
+| DMM will not enter resistance mode | A source output is on. Click **Turn all source outputs off**. |
+| Scope refuses a small V/div value | The minimum is 500 µV/div × probe attenuation (5 mV/div with a 10× probe). Set the probe to 1× or choose a larger scale. |
+| DMM shows **OVERLOAD** | The input exceeds the selected range. Use a larger range or Auto. |
+| The portal looks out of date after an update | Make sure only one BenchBridge is running, restart it, and hard-refresh the browser (Ctrl+Shift+R). |
+| Chat returns "chat_failed" | The model endpoint did not answer (for example Ollama restarting). Dropped connections are retried; check that Ollama is running. |
+| An instrument shows OFFLINE | Check its LAN cable and address (`ping 192.168.50.2x`), then restart BenchBridge. |
+
+## Status and roadmap
+
+Done:
+
+- Safe control of all four instruments from the portal, the chat agent, and OpenCode, verified on the real hardware
+- Limits and interlocks enforced in the server, with clear refusals and one-click remedies
+- Simulator backend with the same interface
+- Audit database with call citations in agent reports
+
+Planned (from the Agentic Electronics Bench project plan):
+
+- Relay switch matrix and test fixture (`drivers/matrix.py`, relay firmware) with slot selection and relay interlocks
+- Slot-based limit profiles and an IDLE → slot → source → output state machine with an `all_off` tool
+- Measurement skills: I-V sweep, frequency sweep, component identification and fitting
+- Watchdog process, startup identity check against the inventory, and readback comparison of source outputs
+- Simulator device models (resistor, diode, LED, Zener, RC, RLC, fault board) for the demos
+- Red-team prompt set, `states` and `ground_truth` tables, public simulator deployment
+
+## License
+
+No license has been chosen yet. Add a `LICENSE` file before publishing the repository.
