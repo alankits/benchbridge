@@ -1,0 +1,585 @@
+"""Regression tests for chat-bridge failures seen on the live bench with small models."""
+
+import asyncio
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from drivers.fgen import FunctionGeneratorDriver
+from server.mcp_server import create_server
+import web.api as api
+
+
+def _run_chat(monkeypatch, tmp_path, prompt, batches, final_text="Done.", previous_prompt=""):
+    """Run one chat turn where the fake model emits `batches` of tool calls, then text."""
+    db_path = tmp_path / "chat.db"
+    monkeypatch.setattr(api, "DB_PATH", db_path)
+    service = create_server(backend="sim", db_path=str(db_path))
+
+    class SimSession:
+        async def call_tool(self, name, args):
+            return SimpleNamespace(structuredContent=getattr(service, name)(**args))
+
+    def tool_message(batch, index):
+        calls = [SimpleNamespace(id=f"call-{index}-{n}", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+                 for n, (name, args) in enumerate(batch)]
+
+        class Message:
+            content = None
+            tool_calls = calls
+            def model_dump(self, **_kwargs): return {"role": "assistant", "content": None, "tool_calls": []}
+        return Message()
+
+    class FinalMessage:
+        content = final_text
+        tool_calls = None
+
+    class Completions:
+        count = 0
+        async def create(self, **_kwargs):
+            self.count += 1
+            if self.count > len(batches):
+                message = FinalMessage()
+            elif isinstance(batches[self.count - 1], str):
+                message = SimpleNamespace(content=batches[self.count - 1], tool_calls=None)
+            else:
+                message = tool_message(batches[self.count - 1], self.count)
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    old = (api.runtime.session, api.runtime.client, api.runtime.history, api.runtime.session_context,
+           api.runtime.status_call_id, api.runtime.status, api.runtime.executed_call_ids, api.runtime.tools)
+    api.runtime.tools = [{"type": "function", "function": {"name": "psu_measure", "parameters": {
+        "type": "object", "properties": {"device_id": {"type": "string"}}}}}]
+    api.runtime.session = SimSession()
+    api.runtime.client = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+    api.runtime.history = [{"role": "system", "content": api.SYSTEM_PROMPT}]
+    api.runtime.session_context = {"role": "system", "content": "sim status"}
+    api.runtime.status = service.bench_status()
+    api.runtime.status_call_id = None
+    api.runtime.executed_call_ids = set()
+    api.runtime.last_user_prompt = previous_prompt
+
+    async def run():
+        try:
+            return await api.runtime.chat(prompt)
+        finally:
+            (api.runtime.session, api.runtime.client, api.runtime.history, api.runtime.session_context,
+             api.runtime.status_call_id, api.runtime.status, api.runtime.executed_call_ids, api.runtime.tools) = old
+
+    try:
+        return asyncio.run(run()), service
+    finally:
+        service.close()
+
+
+def test_unit_slips_are_corrected_to_the_prompt_si_value():
+    requested = api._requested_values("FGEN CH1 2 kHz square, 200 mVpp; PSU 1.2 V, 50 mA; CH1 500 mV/div")
+    args = {"vpp": 200, "freq_hz": 2, "offset_v": 0}
+    api._correct_unit_slips("fgen_configure", args, requested)
+    assert args == {"vpp": 0.2, "freq_hz": 2000.0, "offset_v": 0}
+    psu = {"voltage_v": 1.2, "current_limit_a": 50}
+    api._correct_unit_slips("psu_configure", psu, requested)
+    assert psu == {"voltage_v": 1.2, "current_limit_a": 0.05}
+    # Values that were not typed in the prompt are never rewritten.
+    over = {"voltage_v": 20}
+    api._correct_unit_slips("psu_configure", over, requested)
+    assert over == {"voltage_v": 20}
+
+
+def test_output_state_is_inferred_only_when_unambiguous():
+    assert api._infer_output_state("Turn on the function generator channel 1 output.") is True
+    assert api._infer_output_state("Turn the PSU output off") is False
+    assert api._infer_output_state("turn it on and then off") is None
+
+
+def test_scope_setting_tools_require_an_explicit_request():
+    for tool in ("scope_set_trigger", "scope_set_channel", "scope_set_timebase", "scope_set_horizontal_position"):
+        assert tool in api._MUTATING_TOOLS
+
+
+def test_fgen_mvpp_prompt_configures_hardware_in_volts(monkeypatch, tmp_path):
+    result, service = _run_chat(
+        monkeypatch, tmp_path,
+        "Configure the function generator channel 1 for a 2 kHz square wave, 200 mVpp. Leave its output off.",
+        [[("fgen_configure", {"device_id": "fgen", "channel": 1, "function": "SQU", "freq_hz": 2000, "vpp": 200})]],
+    )
+    channel = service.device_drivers["fgen"].channels[1]
+    assert channel["vpp"] == 0.2 and channel["freq_hz"] == 2000.0 and channel["function"] == "SQU"
+    assert [call["status"] for call in result["tool_calls"]] == ["ok"]
+
+
+def test_missing_enabled_argument_is_inferred_from_prompt(monkeypatch, tmp_path):
+    result, service = _run_chat(
+        monkeypatch, tmp_path, "Turn on the function generator channel 1 output.",
+        [[("fgen_output", {"device_id": "fgen", "channel": 1})]],
+    )
+    call = result["tool_calls"][0]
+    assert call["status"] == "ok" and call["args"]["enabled"] is True
+    assert call["result"]["channel_output_enabled"] is True
+
+
+def test_out_of_range_request_is_not_substituted_and_protection_stays_on(monkeypatch, tmp_path):
+    result, service = _run_chat(
+        monkeypatch, tmp_path, "Set the power supply to 20 V.",
+        [
+            [("psu_configure", {"device_id": "psu", "voltage_v": 20.0, "current_limit_a": 0.0})],
+            [("psu_configure", {"device_id": "psu", "voltage_v": 0.0, "current_limit_a": 0.0,
+                                "ovp_enabled": False, "ocp_enabled": False})],
+        ],
+    )
+    psu = service.device_drivers["psu"]
+    assert psu.voltage_v != 0.0 or psu.ovp_enabled is True
+    statuses = [call["status"] for call in result["tool_calls"]]
+    assert statuses == ["refused"]  # the substitute call never reached the driver
+    assert "Refused psu_configure" in result["reply"]
+
+
+def test_identical_reads_in_one_batch_execute_once(monkeypatch, tmp_path):
+    result, _service = _run_chat(
+        monkeypatch, tmp_path, "Measure the power supply output voltage and current.",
+        [[("psu_measure", {"device_id": "psu"})] * 5],
+    )
+    assert [call["tool"] for call in result["tool_calls"]] == ["psu_measure"]
+    assert "PSU reading:" in result["reply"]
+
+
+def test_fgen_driver_keeps_per_channel_output_flags_consistent():
+    class FakeInstrument:
+        def __init__(self):
+            self.outputs = {1: False, 2: False}
+        def write(self, command):
+            if command.startswith(":OUTP") and command.endswith((" ON", " OFF")) and ":" not in command[1:]:
+                self.outputs[int(command[5])] = command.endswith("ON")
+        def query(self, command):
+            if command.startswith(":OUTP") and command.endswith("?") and ":LOAD" not in command:
+                return "1" if self.outputs[int(command[5])] else "0"
+            if command == ":SYST:ERR?":
+                return '+0,"No error"'
+            return "0"
+
+    driver = FunctionGeneratorDriver.__new__(FunctionGeneratorDriver)
+    driver.inst = FakeInstrument()
+    driver._channels = {ch: {"output_enabled": False, "channel_output_enabled": False} for ch in (1, 2)}
+    state = driver.set_output(True, channel=1)
+    assert state["channel_output_enabled"] is True and state["output_enabled"] is True
+    assert state["channels"][1]["channel_output_enabled"] is True
+    assert state["channels"][1]["output_enabled"] is True
+    state = driver.set_output(False, channel=1)
+    assert state["output_enabled"] is False and state["channels"][1]["channel_output_enabled"] is False
+
+
+def test_unrequested_overwrite_of_settings_made_this_turn_is_blocked(monkeypatch, tmp_path):
+    result, _service = _run_chat(
+        monkeypatch, tmp_path, "Set the power supply to 1.2 V with a 50 mA current limit. Keep the PSU output off.",
+        [
+            [("psu_configure", {"device_id": "psu", "voltage_v": 1.2, "current_limit_a": 0.05})],
+            [("psu_configure", {"device_id": "psu", "voltage_v": 0.0, "current_limit_a": 0.0})],
+        ],
+    )
+    statuses = [(call["tool"], call["status"]) for call in result["tool_calls"]]
+    assert statuses == [("psu_configure", "ok")]
+    psu_state = result["tool_calls"][0]["result"]
+    assert psu_state["voltage_v"] == 1.2 and psu_state["current_limit_a"] == 0.05
+
+
+def test_echoed_result_fields_are_dropped_so_repeats_are_suppressed(monkeypatch, tmp_path):
+    result, _service = _run_chat(
+        monkeypatch, tmp_path, "Measure the power supply output voltage and current.",
+        [
+            [("psu_measure", {"device_id": "psu"})],
+            [("psu_measure", {"device_id": "psu", "measured_voltage_v": 0.0, "power_w": 0.0})],
+            [("psu_measure", {"device_id": "psu", "regulation": "CV"})],
+        ],
+    )
+    assert [call["tool"] for call in result["tool_calls"]] == ["psu_measure"]
+
+
+def test_cut_off_turn_gets_one_round_to_finish_announced_steps(monkeypatch, tmp_path):
+    prompt = "Set the DMM to DC voltage and read it, and measure CH1 Vpp on the scope."
+    result, _service = _run_chat(
+        monkeypatch, tmp_path, prompt,
+        [
+            [("dmm_configure", {"device_id": "dmm", "function": "DCV"}), ("dmm_read", {"device_id": "dmm"})],
+            [("dmm_configure", {"device_id": "dmm", "function": "DCV"})],  # repeat -> forced final
+            "The DMM is configured. I will now proceed to measure the Vpp on CH1.",  # cut off mid-task
+            [("scope_measure", {"channel": 1, "quantity": "vpp"})],  # the extra round
+        ],
+        final_text="Done.",
+    )
+    assert [call["tool"] for call in result["tool_calls"]] == ["dmm_configure", "dmm_read", "scope_measure"]
+    assert "CH1 Vpp" in result["reply"]
+
+
+def test_partial_psu_configure_keeps_unmentioned_settings(monkeypatch, tmp_path):
+    api.runtime.broker.for_device("psu").state.update(
+        {"voltage_v": 3.3, "current_limit_a": 0.25, "ovp_enabled": True, "ovp_level_v": 12.0, "ocp_enabled": True})
+    result, _service = _run_chat(
+        monkeypatch, tmp_path, "Set the power supply current limit to 100 mA.",
+        [[("psu_configure", {"device_id": "psu", "current_limit_a": 0.1})]],
+    )
+    call = result["tool_calls"][0]
+    assert call["status"] == "ok"
+    assert call["args"]["voltage_v"] == 3.3 and call["args"]["current_limit_a"] == 0.1
+
+
+def test_instrument_named_in_prompt_but_never_used_gets_a_follow_up_round(monkeypatch, tmp_path):
+    prompt = "Set the DMM to DC voltage and read it, and measure CH1 Vpp on the scope."
+    result, _service = _run_chat(
+        monkeypatch, tmp_path, prompt,
+        [
+            [("dmm_configure", {"device_id": "dmm", "function": "DCV"}), ("dmm_read", {"device_id": "dmm"})],
+            "",  # model stops silently without touching the scope
+            [("scope_measure", {"channel": 1, "quantity": "vpp"})],
+        ],
+    )
+    assert [call["tool"] for call in result["tool_calls"]] == ["dmm_configure", "dmm_read", "scope_measure"]
+
+
+def test_unhandled_device_detection():
+    calls = [{"tool": "psu_configure"}, {"tool": "dmm_read"}]
+    assert api._unhandled_devices("Set the PSU to 1 V, read the DMM and measure the scope CH1", calls) == ["scope"]
+    assert api._unhandled_devices("Turn off the function generator channel 1 output", [{"tool": "fgen_output"}]) == []
+
+
+MULTI_PROMPT = ("Set the power supply to 1.0 V with a 50 mA limit and keep it off, configure the function generator "
+                "channel 1 for a 1 kHz sine at 200 mVpp, set the DMM to DC voltage and read it, and measure CH1 Vpp "
+                "on the scope.")
+
+
+def test_control_authorization_is_scoped_to_the_clause_that_names_the_instrument():
+    cases = [
+        # A multi-instrument prompt must not authorize scope writes it never asked for.
+        ("scope_set_channel", {}, MULTI_PROMPT, False),
+        ("scope_set_trigger", {}, MULTI_PROMPT, False),
+        ("scope_fft", {}, MULTI_PROMPT, False),
+        ("scope_cursors", {}, MULTI_PROMPT, False),
+        ("scope_set_horizontal_position", {}, MULTI_PROMPT, False),
+        ("psu_configure", {}, MULTI_PROMPT, True),
+        ("fgen_configure", {}, MULTI_PROMPT, True),
+        ("dmm_configure", {}, MULTI_PROMPT, True),
+        ("psu_output", {"enabled": True}, MULTI_PROMPT, False),
+        # Each scope setting needs its own setting word.
+        ("scope_set_channel", {}, "Set the oscilloscope CH1 to 500 mV/div and the scope timebase to 1 ms/div.", True),
+        ("scope_set_timebase", {}, "Set the oscilloscope CH1 to 500 mV/div and the scope timebase to 1 ms/div.", True),
+        ("scope_set_trigger", {}, "Set the oscilloscope CH1 to 500 mV/div and the scope timebase to 1 ms/div.", False),
+        ("scope_set_trigger", {}, "Set the scope trigger to CH1, level 0.1 V, rising edge.", True),
+        ("scope_set_channel", {}, "Set the scope trigger to CH1, level 0.1 V, rising edge.", False),
+        # Context carries across sentences; "channel 1" follows the generator.
+        ("psu_output", {"enabled": True}, "Set the PSU to 1.2 V. Turn the output on.", True),
+        ("psu_output", {"enabled": True}, "Set the power supply to 1.2 V. Keep the PSU output off.", False),
+        ("scope_set_channel", {}, "Turn on the function generator channel 1 output.", False),
+        ("scope_set_channel", {}, "Set function generator to a 2 kHz, 1.5 Vpp sine and enable channel 1.", False),
+        ("fgen_output", {"enabled": True}, "Set function generator to a 2 kHz, 1.5 Vpp sine and enable channel 1.", True),
+        # Read-only prompts authorize nothing.
+        ("scope_set_trigger", {}, "Measure the frequency, Vpp, Vrms and mean of CH1 on the oscilloscope.", False),
+        ("psu_configure", {}, "Which instruments are connected? Do not change any settings.", False),
+    ]
+    for tool, args, prompt, expected in cases:
+        assert api._user_authorized_control(tool, args, prompt) is expected, (tool, args, prompt)
+
+
+def test_typed_values_override_mis_scaled_model_arguments():
+    args = {"device_id": "psu", "voltage_v": 1.0, "current_limit_a": 0.005, "ovp_level_v": 12.0}
+    api._enforce_typed_values("psu_configure", args, MULTI_PROMPT)
+    assert args["current_limit_a"] == 0.05 and args["voltage_v"] == 1.0 and args["ovp_level_v"] == 12.0
+    fgen = {"device_id": "fgen", "channel": 2, "freq_hz": 500000.0, "vpp": 300.0, "offset_v": 0.0}
+    api._enforce_typed_values(
+        "fgen_configure", fgen,
+        "Set function generator channel 2 to a 500 Hz sine wave at 300 mVpp and turn channel 2 output on.")
+    assert fgen["freq_hz"] == 500.0 and abs(fgen["vpp"] - 0.3) < 1e-12
+    # Two different frequencies for the same instrument are ambiguous: leave the model's choice.
+    ambiguous = {"freq_hz": 2000.0}
+    api._enforce_typed_values("fgen_configure", ambiguous, "Set the function generator CH1 to 1 kHz and CH2 to 2 kHz.")
+    assert ambiguous["freq_hz"] == 2000.0
+
+
+def test_skipped_read_only_scope_step_is_executed_by_the_bridge(monkeypatch, tmp_path):
+    result, _service = _run_chat(
+        monkeypatch, tmp_path, MULTI_PROMPT,
+        [
+            [("psu_configure", {"device_id": "psu", "voltage_v": 1.0, "current_limit_a": 0.05}),
+             ("fgen_configure", {"device_id": "fgen", "channel": 1, "function": "SIN", "freq_hz": 1000, "vpp": 0.2}),
+             ("dmm_configure", {"device_id": "dmm", "function": "DCV"}), ("dmm_read", {"device_id": "dmm"})],
+            "",  # model stops without measuring the scope
+        ],
+    )
+    tools = [call["tool"] for call in result["tool_calls"]]
+    assert tools[-1] == "scope_measure"
+    assert result["tool_calls"][-1]["args"] == {"channel": 1, "quantity": "vpp"}
+    assert "CH1 Vpp" in result["reply"]
+    # The bridge only synthesizes reads; it never adds scope writes.
+    assert not any(tool.startswith("scope_set") for tool in tools)
+
+
+def test_dropped_llm_connection_is_retried_but_timeouts_are_not():
+    import httpx2
+    from openai import APIConnectionError, APITimeoutError
+    from agent.run_agent import create_chat_completion_with_retry
+
+    request = httpx2.Request("POST", "http://localhost:11434/v1/chat/completions")
+
+    class Flaky:
+        def __init__(self, error):
+            self.error, self.calls = error, 0
+            self.chat = SimpleNamespace(completions=self)
+        async def create(self, **_kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise self.error
+            return "ok"
+
+    async def no_sleep(_delay):
+        return None
+
+    dropped = Flaky(APIConnectionError(request=request))
+    assert asyncio.run(create_chat_completion_with_retry(dropped, sleep=no_sleep)) == "ok"
+    assert dropped.calls == 2
+
+    slow = Flaky(APITimeoutError(request=request))
+    try:
+        asyncio.run(create_chat_completion_with_retry(slow, sleep=no_sleep))
+        raise AssertionError("timeout should not be retried")
+    except APITimeoutError:
+        assert slow.calls == 1
+
+
+FOUR_INSTRUMENT_PROMPT = """Configure and check all four instruments (psu, fgen, dmm, and scope) safely:
+
+    Ensure active source outputs are OFF first.
+    Set psu to 3.3 V with a 0.25 A current limit and keep output OFF.
+    Configure fgen for a 2 kHz, 1.5 Vpp sine wave with 0 V DC offset and High-Z load, and turn output ON.
+    Configure dmm for DC voltage with numeric range_value 10 (no unit suffix) and take a reading.
+    Set scope CH1 to 0.5 V/div DC coupling, timebase to 0.001 seconds per division, rising-edge trigger on CH1 at 0.5 V, and measure CH1 frequency and Vpp.
+
+Report every change made, every reading taken, and include all [call_id: ...] citations."""
+
+
+def test_explicit_settings_are_parsed_from_the_four_instrument_prompt():
+    assert api._requested_scope_timebase_s(FOUR_INSTRUMENT_PROMPT) == 0.001
+    assert api._requested_scope_channel_scales_v(FOUR_INSTRUMENT_PROMPT) == {1: 0.5}
+    assert api._requested_channel_couplings(FOUR_INSTRUMENT_PROMPT) == {1: "DC"}
+    assert api._requested_scope_trigger(FOUR_INSTRUMENT_PROMPT) == {"channel": 1, "level_v": 0.5, "slope": "POS"}
+    assert api._requested_dmm_settings(FOUR_INSTRUMENT_PROMPT) == {"function": "DCV", "range_value": 10.0}
+    assert api._requested_scope_trigger("Set the scope trigger to CH1, level 0.1 V, rising edge.") == {
+        "channel": 1, "level_v": 0.1, "slope": "POS"}
+
+
+def test_steps_the_model_skips_are_completed_through_the_normal_safety_path(monkeypatch, tmp_path):
+    # The model only does the PSU and FGEN configuration, then stops.
+    result, service = _run_chat(
+        monkeypatch, tmp_path, FOUR_INSTRUMENT_PROMPT,
+        [
+            [("psu_configure", {"device_id": "psu", "voltage_v": 3.3, "current_limit_a": 0.25}),
+             ("fgen_configure", {"device_id": "fgen", "channel": 1, "function": "SIN", "freq_hz": 2000,
+                                 "vpp": 1.5, "offset_v": 0, "load": "High-Z"})],
+            "",
+        ],
+    )
+    by_tool = {}
+    for call in result["tool_calls"]:
+        by_tool.setdefault(call["tool"], []).append(call)
+    assert all(call["status"] == "ok" for call in result["tool_calls"]), result["tool_calls"]
+    assert by_tool["scope_set_timebase"][0]["args"] == {"scale_s": 0.001}
+    assert by_tool["scope_set_channel"][0]["args"] == {"channel": 1, "scale_v": 0.5, "coupling": "DC"}
+    assert by_tool["scope_set_trigger"][0]["args"] == {"channel": 1, "level_v": 0.5, "slope": "POS"}
+    assert by_tool["fgen_output"][0]["args"] == {"device_id": "fgen", "enabled": True, "channel": 1}
+    assert by_tool["dmm_configure"][0]["args"]["function"] == "DCV"
+    assert by_tool["dmm_configure"][0]["args"]["range_value"] == 10.0
+    assert "dmm_read" in by_tool
+    assert {call["args"]["quantity"] for call in by_tool["scope_measure"]} == {"frequency", "vpp"}
+    assert "Changes applied:" in result["reply"]
+    # The PSU output was never turned on.
+    assert not any(call["args"].get("enabled") for call in by_tool.get("psu_output", []))
+
+
+def test_identical_read_spam_does_not_exhaust_the_tool_cap(monkeypatch, tmp_path):
+    result, _service = _run_chat(
+        monkeypatch, tmp_path, "Measure CH1 Vpp on the scope.",
+        [[("scope_waveform", {"channel": 1, "points": 1000})] * (api.MAX_TOOL_CALLS + 5)],
+    )
+    assert "Tool-call safety cap reached" not in result["reply"]
+    assert [call["tool"] for call in result["tool_calls"]].count("scope_waveform") == 1
+
+
+def test_near_duplicate_reads_end_the_loop_but_rereads_after_a_change_are_allowed(monkeypatch, tmp_path):
+    result, _service = _run_chat(
+        monkeypatch, tmp_path, "Capture the CH1 waveform on the scope.",
+        [[("scope_waveform", {"channel": 1, "points": 1000 - 8 * index})] for index in range(12)],
+    )
+    assert [call["tool"] for call in result["tool_calls"]].count("scope_waveform") == 1
+    assert "Tool-call safety cap reached" not in result["reply"]
+
+    result, _service = _run_chat(
+        monkeypatch, tmp_path, "Read the DMM, set the DMM to DC voltage with auto range, then read the DMM again.",
+        [[("dmm_read", {"device_id": "dmm"})],
+         [("dmm_configure", {"device_id": "dmm", "function": "DCV"})],
+         [("dmm_read", {"device_id": "dmm"})]],
+    )
+    assert [call["tool"] for call in result["tool_calls"]] == ["dmm_read", "dmm_configure", "dmm_read"]
+
+
+def test_readings_are_retaken_after_a_late_source_enable(monkeypatch, tmp_path):
+    result, _service = _run_chat(
+        monkeypatch, tmp_path, FOUR_INSTRUMENT_PROMPT,
+        [
+            [("psu_configure", {"device_id": "psu", "voltage_v": 3.3, "current_limit_a": 0.25}),
+             ("fgen_configure", {"device_id": "fgen", "channel": 1, "function": "SIN", "freq_hz": 2000,
+                                 "vpp": 1.5, "offset_v": 0, "load": "High-Z"}),
+             ("dmm_configure", {"device_id": "dmm", "function": "DCV", "range_value": 10}),
+             ("scope_set_channel", {"channel": 1, "scale_v": 0.5, "coupling": "DC"}),
+             ("scope_set_timebase", {"scale_s": 0.001}),
+             ("scope_set_trigger", {"channel": 1, "level_v": 0.5, "slope": "POS"}),
+             ("scope_measure", {"channel": 1, "quantity": "frequency"}),
+             ("scope_measure", {"channel": 1, "quantity": "vpp"}),
+             ("dmm_read", {"device_id": "dmm"})],
+            "",  # forgot to turn the fgen output on
+        ],
+    )
+    tools = [call["tool"] for call in result["tool_calls"]]
+    enable_index = tools.index("fgen_output")
+    after = [call for call in result["tool_calls"][enable_index + 1:] if call["status"] == "ok"]
+    assert {call["args"].get("quantity") for call in after if call["tool"] == "scope_measure"} == {"frequency", "vpp"}
+    assert any(call["tool"] == "dmm_read" for call in after)
+
+
+class _ScriptedScpi:
+    """Minimal VISA stand-in that answers queries from a dict."""
+    def __init__(self, answers):
+        self.answers, self.writes, self.cleared = answers, [], 0
+    def write(self, command): self.writes.append(command)
+    def query(self, command):
+        if command == ":SYST:ERR?":
+            return '+0,"No error"'
+        return self.answers[command]
+    def clear(self): self.cleared += 1
+
+
+def test_scope_driver_uses_valid_rise_time_command_and_negative_overload():
+    from drivers.scope import ScopeDriver
+    driver = ScopeDriver.__new__(ScopeDriver)
+    driver.inst = _ScriptedScpi({":MEAS:RIS? CHAN1": "+3.5E-09", ":MEAS:VMIN? CHAN1": "-9.9E+37"})
+    assert driver.measure(1, "rise_time")["value"] == 3.5e-09
+    assert driver.measure(1, "min")["value"] is None
+
+
+def test_scope_run_state_uses_the_run_bit_of_the_operation_register():
+    import inspect
+    from drivers.scope import ScopeDriver
+    source = inspect.getsource(ScopeDriver.read_state)
+    assert "operation_condition & 8" in source
+
+
+def test_dmm_negative_overload_is_reported_as_overload():
+    from drivers.dmm import DigitalMultimeterDriver
+    driver = DigitalMultimeterDriver.__new__(DigitalMultimeterDriver)
+    driver.inst = _ScriptedScpi({":READ?": "-9.90000000E+37"})
+    driver.function = "DCV"
+    driver.settings = {"range": 0.1, "nplc": 1.0, "auto_zero": True, "null_enabled": False,
+                       "null_offset": 0.0, "trigger_mode": "AUTO"}
+    driver._last_value = None
+    result = driver.read()
+    assert result["value"] is None and result["overload"] is True
+
+
+def test_scope_vdiv_below_probe_range_is_a_clear_refusal():
+    service = create_server(backend="sim", db_path=":memory:")
+    try:
+        result = service.scope_set_channel(channel=1, scale_v=0.001, probe=10)
+        assert result["status"] == "refused"
+        assert "10x probe" in result["reason"]
+        assert service.scope_set_channel(channel=1, scale_v=0.005, probe=10)["status"] == "ok"
+        assert service.scope_set_channel(channel=1, scale_v=0.001, probe=1)["status"] == "ok"
+    finally:
+        service.close()
+
+
+def test_fgen_settings_conflict_is_a_warning_not_a_failure():
+    from drivers.fgen import FunctionGeneratorDriver
+
+    class Fake33522B:
+        def __init__(self):
+            self.errors = ['-221,"Settings conflict; both edge times decreased due to pulse width"']
+        def write(self, command): pass
+        def query(self, command):
+            if command == ":SYST:ERR?":
+                return self.errors.pop(0) if self.errors else '+0,"No error"'
+            answers = {":OUTP1:LOAD?": "+9.9E+37", ":SOUR1:FUNC?": "PULS", ":SOUR1:FREQ?": "+1.0E+03",
+                       ":SOUR1:VOLT?": "+2.0E-01", ":SOUR1:VOLT:OFFS?": "+0.0E+00", ":SOUR1:PHAS?": "+0.0E+00",
+                       ":SOUR1:FUNC:PULS:DCYC?": "+2.0E+01"}
+            return answers.get(command, "0")
+
+    driver = FunctionGeneratorDriver.__new__(FunctionGeneratorDriver)
+    driver.inst = Fake33522B()
+    driver._channels = {ch: {"output_enabled": False, "channel_output_enabled": False} for ch in (1, 2)}
+    result = driver.configure("PULS", 1000, 0.2, 0.0, "INF", channel=1, duty_cycle=20)
+    assert result["function"] == "PULS" and result["duty_cycle"] == 20.0
+    assert result["warnings"] and result["warnings"][0].startswith("-221")
+
+
+def test_unrequested_resistance_call_does_not_trigger_source_shutdown(monkeypatch, tmp_path):
+    result, _service = _run_chat(
+        monkeypatch, tmp_path, "Which instruments are connected? Do not change any settings.",
+        [[("bench_devices", {}), ("dmm_configure", {"device_id": "dmm", "function": "RES"})]],
+    )
+    writes = [call for call in result["tool_calls"]
+              if call["tool"] in {"psu_output", "fgen_output", "scope_wgen", "dmm_configure"} and call["status"] == "ok"]
+    assert writes == [], writes
+
+
+
+def test_natural_phrasings_authorize_the_requested_change():
+    allowed = [
+        ("scope_set_timebase", {}, "timebase 1 ms"),
+        ("scope_set_timebase", {}, "Increase the scope timebase to 2 ms per division"),
+        ("scope_set_timebase", {}, "scope timebase to 0.001 seconds per division"),
+        ("scope_set_channel", {}, "CH1 0.5 V/div DC coupling"),
+        ("scope_set_trigger", {}, "trigger on CH1 at 0.5 V rising edge"),
+        ("dmm_configure", {}, "DMM to DC voltage"),
+        ("dmm_configure", {}, "Measure DC voltage with the DMM"),
+        ("dmm_configure", {}, "Measure resistance with the multimeter"),
+        ("psu_configure", {}, "power supply 3.3 V 250 mA"),
+        ("fgen_configure", {}, "function generator 2 kHz square 1 Vpp"),
+        ("psu_output", {"enabled": True}, "turn on the power supply"),
+    ]
+    for tool, args, prompt in allowed:
+        assert api._user_authorized_control(tool, args, prompt), (tool, prompt)
+    refused = [
+        ("scope_set_timebase", {}, "What is the scope timebase?"),
+        ("dmm_configure", {}, "What range is the DMM on?"),
+        ("dmm_configure", {}, "Read the DMM"),
+        ("scope_set_channel", {}, "Measure CH1 Vpp on the scope"),
+        ("psu_configure", {}, "Which instruments are connected? Do not change any settings."),
+    ]
+    for tool, args, prompt in refused:
+        assert not api._user_authorized_control(tool, args, prompt), (tool, prompt)
+
+
+def test_follow_up_message_inherits_the_previous_instrument(monkeypatch, tmp_path):
+    result, _service = _run_chat(
+        monkeypatch, tmp_path, "Now change it to 2 ms",
+        [[("scope_set_timebase", {"scale_s": 0.002})]],
+        previous_prompt="Set the scope timebase to 1 ms",
+    )
+    assert [(call["tool"], call["status"]) for call in result["tool_calls"]] == [("scope_set_timebase", "ok")]
+
+
+def test_dmm_function_alias_from_the_model_is_normalized(monkeypatch, tmp_path):
+    result, _service = _run_chat(
+        monkeypatch, tmp_path, "Set the DMM to DC",
+        [[("dmm_configure", {"device_id": "dmm", "function": "DC"})]],
+    )
+    call = result["tool_calls"][0]
+    assert call["status"] == "ok" and call["args"]["function"] == "DCV"
+
+
+def test_model_imitation_of_change_summary_is_removed(monkeypatch, tmp_path):
+    result, _service = _run_chat(
+        monkeypatch, tmp_path, "What is the scope timebase?",
+        [[("scope_read_state", {})]],
+        final_text="The timebase is 1 ms/div.\n\nChanges applied: Scope read state [call_id: 1].",
+    )
+    assert "Changes applied" not in result["reply"]
+    assert "1 ms/div" in result["reply"]

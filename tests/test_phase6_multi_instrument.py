@@ -115,9 +115,9 @@ def test_device_broker_locks_are_independent():
     asyncio.run(run())
 
 
-def test_psu_safety_refusal_and_audit_device_id(tmp_path):
+def test_psu_safety_refusal_and_audit_device_id(tmp_path, monkeypatch):
     db_path = tmp_path / "devices.db"
-    service = create_server(backend="sim", db_path=str(db_path))
+    service = _service_with_source_policy(tmp_path, monkeypatch, False, db_path=db_path)
     try:
         valid = service.psu_configure("psu", 5.0, 0.5)
         assert valid["status"] == "ok"
@@ -178,6 +178,104 @@ def test_psu_safety_refusal_and_audit_device_id(tmp_path):
         ]
 
 
+def _service_with_source_policy(tmp_path, monkeypatch, allow_simultaneous, db_path=None):
+    from safety import SafetyValidator
+    import yaml
+
+    limits = SafetyValidator().get_limits()
+    limits.setdefault("bench", {})["allow_simultaneous_sources"] = allow_simultaneous
+    limits["bench"]["wiring_description"] = "Test bench wiring policy"
+    path = tmp_path / f"limits-{allow_simultaneous}.yaml"
+    path.write_text(yaml.safe_dump(limits), encoding="utf-8")
+    monkeypatch.setattr(mcp_module, "SafetyValidator", lambda: SafetyValidator(path))
+    return create_server(
+        backend="sim",
+        db_path=str(db_path or tmp_path / f"policy-{allow_simultaneous}.db"),
+    )
+
+
+@pytest.mark.parametrize("allow_simultaneous", [False, True])
+def test_configurable_source_policy_preserves_dmm_resistance_interlock(
+    tmp_path, monkeypatch, allow_simultaneous,
+):
+    service = _service_with_source_policy(tmp_path, monkeypatch, allow_simultaneous)
+    try:
+        assert service.psu_configure("psu", 3.3, 0.2, True, 12.0, True)["status"] == "ok"
+        assert service.fgen_configure("fgen", "SIN", 1000, 1.0)["status"] == "ok"
+        assert service.psu_output("psu", True)["status"] == "ok"
+        fgen_enabled = service.fgen_output("fgen", True)
+        scope_enabled = service.scope_wgen(True, "SIN", 1000, 0.5, 0.0)
+
+        if allow_simultaneous:
+            assert fgen_enabled["status"] == "ok"
+            assert scope_enabled["status"] == "ok"
+            assert service.dmm_configure("dmm", "RES")["status"] == "refused"
+            assert service.psu_output("psu", False)["status"] == "ok"
+            assert service.fgen_output("fgen", False)["status"] == "ok"
+            assert service.scope_wgen(False)["status"] == "ok"
+            assert service.dmm_configure("dmm", "RES")["status"] == "ok"
+            assert service.psu_output("psu", True)["status"] == "refused"
+        else:
+            assert fgen_enabled["status"] == "refused"
+            assert scope_enabled["status"] == "refused"
+            assert service.dmm_configure("dmm", "RES")["status"] == "refused"
+            assert service.psu_output("psu", False)["status"] == "ok"
+            assert service.fgen_output("fgen", True)["status"] == "ok"
+            assert service.dmm_configure("dmm", "RES")["status"] == "refused"
+
+        decisions = service.store.connection.execute(
+            "SELECT device_id, source, status, refusal_reason FROM calls "
+            "WHERE tool IN ('psu_output', 'fgen_output', 'scope_wgen', 'dmm_configure') ORDER BY id"
+        ).fetchall()
+        assert decisions
+        assert all(device_id and source == "mcp" for device_id, source, _status, _reason in decisions)
+        assert all((status == "refused") == bool(reason) for _device, _source, status, reason in decisions)
+    finally:
+        service.close()
+
+
+def test_multi_source_policy_does_not_bypass_stored_fgen_limits(tmp_path, monkeypatch):
+    service = _service_with_source_policy(tmp_path, monkeypatch, True)
+    try:
+        driver = service.device_drivers["fgen"]
+        driver.channels[1]["vpp"] = 5.5
+        refused = service.fgen_output("fgen", True, 1)
+        assert refused["status"] == "refused"
+        assert "vpp=5.5" in refused["reason"]
+        assert driver.channels[1]["channel_output_enabled"] is False
+    finally:
+        service.close()
+
+
+def test_safety_guide_endpoint_reports_policy_limits_and_live_conflicts(monkeypatch):
+    limits = deepcopy(api.runtime.broker.safety_limits)
+    limits.setdefault("bench", {})["allow_simultaneous_sources"] = False
+    limits["bench"]["wiring_description"] = "Shared bus test fixture"
+    monkeypatch.setattr(api.runtime.broker, "safety_limits", limits)
+
+    states = {
+        "scope": {**api.runtime.broker.for_device("scope").state, "wgen": {"enabled": False}},
+        "psu": {"voltage_v": 0.0, "current_limit_a": 2.06, "ovp_level_v": 22.0,
+                "ovp_enabled": True, "output_enabled": True},
+        "fgen": {"output_enabled": True, "channels": {"1": {"channel_output_enabled": True, "vpp": 6.0}}},
+        "dmm": {"function": "RES"},
+    }
+    for device_id, state in states.items():
+        monkeypatch.setattr(api.runtime.broker.for_device(device_id), "state", state)
+        monkeypatch.setattr(api.runtime.broker.for_device(device_id), "connected", True)
+    monkeypatch.setattr(api.runtime.broker.for_device("fgen"), "connected", False)
+
+    guide = asyncio.run(api.get_safety_guide())
+    issue_ids = {issue["id"] for issue in guide["issues"]}
+    assert guide["policy"]["mode"] == "single_source"
+    assert guide["policy"]["wiring_description"] == "Shared bus test fixture"
+    assert guide["limits"] == limits
+    assert set(guide["active_sources"]) == {"psu", "fgen"}
+    assert {"psu-limit:current_limit_a", "psu-limit:ovp_level_v", "dmm-res-source-conflict",
+            "single-source-conflict", "offline:fgen", "fgen-limit:1:vpp"} <= issue_ids
+    assert all(issue.get("resolution") for issue in guide["issues"])
+
+
 def test_psu_output_enable_rechecks_existing_hardware_settings(tmp_path):
     service = create_server(backend="sim", db_path=str(tmp_path / "psu-enable-limits.db"))
     try:
@@ -223,6 +321,13 @@ def test_configure_tools_default_ids_and_normalize_legacy_aliases(tmp_path):
         assert [psu_default["status"], fgen_default["status"], dmm_default["status"]] == ["ok"] * 3
         assert [psu_default["device_id"], fgen_default["device_id"], dmm_default["device_id"]] == ["psu", "fgen", "dmm"]
 
+        for load_alias in ("HIGH", "HIGH-Z", "HIGH_Z", "High Impedance"):
+            configured = service.fgen_configure(
+                "fgen", "SIN", 1500, 1.2, 0.0, load_alias,
+            )
+            assert configured["status"] == "ok"
+            assert service.fgen_state("fgen")["load"] == "INF"
+
         assert service.psu_configure("PSU-001", 4.0, 0.3)["device_id"] == "psu"
         assert service.fgen_configure("FG-001", "SQU", 2000, 1.0)["device_id"] == "fgen"
         assert service.dmm_configure("DMM-001", "DCV", 100)["device_id"] == "dmm"
@@ -232,6 +337,42 @@ def test_configure_tools_default_ids_and_normalize_legacy_aliases(tmp_path):
             schema = tools[name].parameters
             assert "device_id" not in schema.get("required", [])
             assert schema["properties"]["device_id"]["default"] == name.split("_")[0]
+        fgen_load_schema = tools["fgen_configure"].parameters["properties"]["load"]
+        assert fgen_load_schema["type"] == "string"
+        assert "high impedance/high-Z" in fgen_load_schema["description"]
+    finally:
+        service.close()
+
+
+def test_dmm_configure_accepts_unit_suffixed_and_numeric_ranges(tmp_path):
+    service = create_server(backend="sim", db_path=str(tmp_path / "dmm-unit-ranges.db"))
+    try:
+        suffixed = service.dmm_configure("dmm", "DCV", "10V")
+        numeric = service.dmm_configure("dmm", "DCV", 10.0)
+        millivolts = service.dmm_configure("dmm", "DCV", "100mV")
+        resistance = service.dmm_configure("dmm", "RES", "1kohm")
+        resistance_short = service.dmm_configure("dmm", "RES", "10k")
+
+        assert suffixed["status"] == numeric["status"] == millivolts["status"] == "ok"
+        assert suffixed["range"] == numeric["range"] == 10.0
+        assert millivolts["range"] == 0.1
+        assert resistance["status"] == resistance_short["status"] == "ok"
+        assert resistance["range"] == 1000.0
+        assert resistance_short["range"] == 10000.0
+    finally:
+        service.close()
+
+
+def test_fgen_output_accepts_scientific_notation_50_ohm_readback(tmp_path):
+    service = create_server(backend="sim", db_path=str(tmp_path / "fgen-load-readback.db"))
+    try:
+        configured = service.fgen_configure("fgen", "SIN", 1000, 1.0, 0.0, "50")
+        assert configured["status"] == "ok"
+        # Keysight VISA readbacks commonly encode 50 Ω in scientific notation.
+        service.device_drivers["fgen"].channels[1]["load"] = "+5.00000000000000E+01"
+        output = service.fgen_output("fgen", True, 1)
+        assert output["status"] == "ok"
+        assert output["channel_output_enabled"] is True
     finally:
         service.close()
 

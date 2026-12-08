@@ -53,6 +53,13 @@ class ScopeDriver:
             errors.append(error)
         raise RuntimeError("Scope error queue did not drain after 50 entries: " + "; ".join(errors))
 
+    def _recover_session(self) -> None:
+        try:
+            self.inst.clear()
+            self.drain_errors()
+        except Exception:
+            pass
+
     def _assert_no_errors(self) -> None:
         errors = self.drain_errors()
         if errors:
@@ -72,15 +79,21 @@ class ScopeDriver:
             "max": (f":MEAS:VMAX? CHAN{channel}", "V"),
             "min": (f":MEAS:VMIN? CHAN{channel}", "V"),
             "duty_cycle": (f":MEAS:DUTY? CHAN{channel}", "%"),
-            "rise_time": (f":MEAS:RISE? CHAN{channel}", "s"),
+            "rise_time": (f":MEAS:RIS? CHAN{channel}", "s"),
             "phase": (":MEAS:PHAS? CHAN2,CHAN1", "deg"),
         }
         if q not in commands:
             raise ValueError(f"Unsupported quantity: {quantity}")
         command, unit = commands[q]
-        value = float(self.inst.query(command))
+        try:
+            value = float(self.inst.query(command))
+        except Exception:
+            # A query that never answers leaves a stale reply in the session;
+            # clear it so the next command is not corrupted.
+            self._recover_session()
+            raise
         self._assert_no_errors()
-        if value >= 1e30 or not math.isfinite(value):
+        if abs(value) >= 1e30 or not math.isfinite(value):
             value = None
         return {"channel": channel, "quantity": q, "value": value, "unit": unit}
 
@@ -377,7 +390,8 @@ class ScopeDriver:
             acquisition_reply, acquisition_reply
         )
         operation_condition = int(float(self.inst.query(":OPER:COND?")))
-        acquisition_state = "RUN" if operation_condition & 1 else "STOP"
+        # InfiniiVision Operation Status Condition register: bit 3 (8) = Run.
+        acquisition_state = "RUN" if operation_condition & 8 else "STOP"
         state = {
             "channels": channels,
             "display_clear_count": getattr(self, "_display_clear_count", 0),

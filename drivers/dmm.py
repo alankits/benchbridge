@@ -5,6 +5,8 @@ import math
 
 import pyvisa
 
+from safety.units import parse_dmm_range
+
 
 class DigitalMultimeterDriver:
     _commands = {"DCV": ":CONF:VOLT:DC", "RES": ":CONF:RES"}
@@ -60,7 +62,8 @@ class DigitalMultimeterDriver:
         # the function as well so the active mode is unambiguous on the 34461A.
         scpi_function = "VOLT:DC" if normalized == "DCV" else "RES"
         self.inst.write(f':SENS:FUNC "{scpi_function}"')
-        if str(range_value).upper() == "AUTO":
+        range_value = parse_dmm_range(range_value, normalized)
+        if range_value == "AUTO":
             self.inst.write(f":SENS:{family}:RANG:AUTO ON")
             actual_range: str | float = "AUTO"
         else:
@@ -101,10 +104,12 @@ class DigitalMultimeterDriver:
                 raw_value = self.inst.query(":READ?")
             self._assert_no_errors()
             value = float(raw_value)
-            if value >= 1e30 or not math.isfinite(value):
+            # The 34461A reports overload as +/-9.9E+37.
+            if abs(value) >= 1e30 or not math.isfinite(value):
                 value = None
             self._last_value = value
-        return {"function": self.function, "value": value, "unit": self._units[self.function], **self.settings}
+        return {"function": self.function, "value": value, "overload": value is None,
+                "unit": self._units[self.function], **self.settings}
 
     def read_state(self) -> dict[str, Any]:
         function_reply = str(self.inst.query(":SENS:FUNC?")).strip().upper().replace('"', "")

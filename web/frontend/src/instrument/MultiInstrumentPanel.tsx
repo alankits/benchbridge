@@ -36,6 +36,7 @@ export default function MultiInstrumentPanel({ device }: Props) {
   const [triggerMode, setTriggerMode] = useState<'AUTO' | 'SINGLE' | 'HOLD'>('AUTO')
   const [dmmRunning, setDmmRunning] = useState(false)
   const [dmmValue, setDmmValue] = useState<number | null>(null)
+  const [dmmOverload, setDmmOverload] = useState(false)
   const [history, setHistory] = useState<Array<{ value: number; time: string }>>([])
   const [fgenFunction, setFgenFunction] = useState<FgenFunction>('SIN')
   const [fgenChannel, setFgenChannel] = useState<1 | 2>(1)
@@ -68,13 +69,17 @@ export default function MultiInstrumentPanel({ device }: Props) {
     setTriggerMode(device.state.trigger_mode === 'SINGLE' || device.state.trigger_mode === 'HOLD' ? device.state.trigger_mode : 'AUTO')
     setDmmValue(typeof device.state.value === 'number' ? device.state.value : null)
     setFgenFunction((device.state.function as FgenFunction) ?? 'SIN')
-    setFrequency(Number(device.state.freq_hz ?? 1000))
+    // DC and Noise report 0 Hz; keep the last real frequency so switching back
+    // to a periodic waveform does not send 0 Hz.
+    if (Number(device.state.freq_hz) > 0) setFrequency(Number(device.state.freq_hz))
     setAmplitude(Number(device.state.vpp ?? 1))
     setOffset(Number(device.state.offset_v ?? 0))
     setPhase(Number(device.state.phase_deg ?? 0))
     setDuty(Number(device.state.duty_cycle ?? 50))
     setLoad(String(device.state.load ?? 'INF'))
-    setFgenChannel(device.state.channel === 2 ? 2 : 1)
+    // Keep fgenChannel as operator-owned UI state. device.state.channel is only
+    // the last channel read by the backend; mirroring it here makes each read
+    // switch the selection and trigger another read.
   }, [device.device_id, device.state, settingsDirty])
 
   const run = async (operation: () => Promise<Payload>, onSuccess?: (result: Payload) => void) => {
@@ -89,6 +94,32 @@ export default function MultiInstrumentPanel({ device }: Props) {
       return null
     } finally { setBusy(false) }
   }
+
+  // One-click remedies for the safety interlocks, offered next to the refusal.
+  const quickFix = (() => {
+    if (/configured for resistance/i.test(error)) {
+      return { label: 'Switch DMM to DCV', action: () => send('/api/v1/dmm/dmm/configure', 'POST', { function: 'DCV', range_value: 'AUTO' }) }
+    }
+    if (/overvoltage protection must be enabled/i.test(error)) {
+      return { label: 'Turn OVP on', action: async () => {
+        const result = await send(`${api}/protection`, 'POST', { ovp_enabled: true, ovp_level_v: ovpLevel, ocp_enabled: ocpEnabled })
+        setOvpEnabled(true)
+        return result
+      } }
+    }
+    if (/refused while source output/i.test(error)) {
+      return { label: 'Turn all source outputs off', action: async () => {
+        await send('/api/v1/psu/psu/output', 'POST', { enabled: false })
+        for (const channel of [1, 2]) await send('/api/v1/fgen/fgen/output', 'POST', { channel, enabled: false })
+        const scope = await send('/api/v1/scope/state', 'GET')
+        const wgen = ((scope.data as Payload | undefined)?.state as Payload | undefined)?.wgen ?? (scope.state as Payload | undefined)?.wgen ?? scope.wgen
+        if (wgen && typeof wgen === 'object') await send('/api/v1/scope/wgen', 'POST', { ...(wgen as Payload), enabled: false })
+        return {}
+      } }
+    }
+    return null
+  })()
+  const applyQuickFix = quickFix ? () => void run(quickFix.action) : undefined
 
   const editNumber = (setter: (value: number) => void) => (value: number) => {
     setter(value)
@@ -107,7 +138,7 @@ export default function MultiInstrumentPanel({ device }: Props) {
       if (!active) return
       const state = (response.data && typeof response.data === 'object' ? response.data : response) as Payload
       setFgenFunction((state.function as FgenFunction) ?? 'SIN')
-      setFrequency(Number(state.freq_hz ?? 1000))
+      if (Number(state.freq_hz) > 0) setFrequency(Number(state.freq_hz))
       setAmplitude(Number(state.vpp ?? 1))
       setOffset(Number(state.offset_v ?? 0))
       setPhase(Number(state.phase_deg ?? 0))
@@ -121,6 +152,7 @@ export default function MultiInstrumentPanel({ device }: Props) {
     await run(() => send(`${api}/read`, 'GET'), (result) => {
       const value = typeof result.value === 'number' ? result.value : null
       setDmmValue(value)
+      setDmmOverload(result.overload === true)
       if (value != null) setHistory((previous) => [{ value, time: new Date().toLocaleTimeString() }, ...previous].slice(0, 24))
     })
   }
@@ -144,7 +176,7 @@ export default function MultiInstrumentPanel({ device }: Props) {
       channel: fgenChannel, function: fgenFunction, freq_hz: frequency, vpp: amplitude,
       offset_v: offset, phase_deg: phase, duty_cycle: duty, load,
     }), () => setSettingsDirty(false))
-    return <InstrumentChassis device={device} error={error}>
+    return <InstrumentChassis device={device} error={error} fixLabel={quickFix?.label} onFix={applyQuickFix}>
       <div className="instrument-display fgen-display">
         <div className="device-screen-heading"><span>33522B · TRUEFORM</span><span>{`CH${fgenChannel}`} · {fgenFunction}</span><span className={outputOn ? 'screen-on' : 'screen-off'}>OUTPUT {outputOn ? 'ON' : 'OFF'}</span></div>
         <svg className="fgen-waveform" viewBox="0 0 900 260" role="img" aria-label={`${fgenFunction} waveform preview`}>
@@ -172,11 +204,11 @@ export default function MultiInstrumentPanel({ device }: Props) {
             </select></label>
           </div>
           <div className="instrument-knob-row">
-            <RotaryKnob label="Frequency" value={frequency} min={0.1} max={20_000_000} step={10} accent="#56e2ad" format={(value) => `${number(value)} Hz`} onChange={editNumber(setFrequency)} />
-            <RotaryKnob label="Amplitude · Vpp" value={amplitude} min={0.02} max={5} step={0.01} accent="#8bd5ff" format={(value) => `${number(value)} Vpp`} onChange={editNumber(setAmplitude)} />
-            <RotaryKnob label="DC Offset" value={offset} min={-2.5} max={2.5} step={0.01} accent="#ffc777" format={(value) => `${number(value)} V`} onChange={editNumber(setOffset)} />
-            <RotaryKnob label="Phase" value={phase} min={0} max={360} step={1} accent="#c7a6ff" format={(value) => `${number(value)}°`} onChange={editNumber(setPhase)} />
-            <RotaryKnob label={fgenFunction === 'RAMP' ? 'Symmetry' : 'Duty Cycle'} value={duty} min={1} max={99} step={1} accent="#ff8bac" format={(value) => `${number(value)}%`} onChange={editNumber(setDuty)} />
+            <RotaryKnob editable label="Frequency" value={frequency} min={0.1} max={20_000_000} step={10} accent="#56e2ad" format={(value) => `${number(value)} Hz`} onChange={editNumber(setFrequency)} />
+            <RotaryKnob editable label="Amplitude · Vpp" value={amplitude} min={0.02} max={5} step={0.01} accent="#8bd5ff" format={(value) => `${number(value)} Vpp`} onChange={editNumber(setAmplitude)} />
+            <RotaryKnob editable label="DC Offset" value={offset} min={-2.5} max={2.5} step={0.01} accent="#ffc777" format={(value) => `${number(value)} V`} onChange={editNumber(setOffset)} />
+            <RotaryKnob editable label="Phase" value={phase} min={0} max={360} step={1} accent="#c7a6ff" format={(value) => `${number(value)}°`} onChange={editNumber(setPhase)} />
+            <RotaryKnob editable label={fgenFunction === 'RAMP' ? 'Symmetry' : 'Duty Cycle'} value={duty} min={1} max={99} step={1} accent="#ff8bac" format={(value) => `${number(value)}%`} onChange={editNumber(setDuty)} />
           </div>
           <div className="device-toolbar-row device-settings-footer">
             <label className="instrument-field">Load<select value={load} onChange={(event) => { setLoad(event.target.value); setSettingsDirty(true) }}><option value="INF">High-Z / INF</option><option value="50">50 Ω</option></select></label>
@@ -197,7 +229,7 @@ export default function MultiInstrumentPanel({ device }: Props) {
     const output = Boolean(device.state.output_enabled)
     const measuredVoltage = Number(device.state.measured_voltage_v ?? 0)
     const measuredCurrent = Number(device.state.measured_current_a ?? 0)
-    return <InstrumentChassis device={device} error={error}>
+    return <InstrumentChassis device={device} error={error} fixLabel={quickFix?.label} onFix={applyQuickFix}>
       <div className="instrument-display psu-display">
         <div className="device-screen-heading"><span>E36103B · DC POWER</span><span className={output ? 'screen-on' : 'screen-off'}>OUTPUT {output ? 'ON' : 'OFF'}</span><span>{String(device.state.regulation ?? 'CV')}</span></div>
         <div className="psu-screen-measurements"><div><span>VOLTAGE</span><strong>{output ? number(measuredVoltage) : '0.000'}</strong><i>V</i></div><div><span>CURRENT</span><strong>{output ? number(measuredCurrent) : '0.000'}</strong><i>A</i></div><div><span>POWER</span><strong>{output ? number(Number(device.state.power_w ?? measuredVoltage * measuredCurrent)) : '0.000'}</strong><i>W</i></div></div>
@@ -210,8 +242,8 @@ export default function MultiInstrumentPanel({ device }: Props) {
           <SectionHeading title="Output & Setpoints" tag="E36103B" />
           <div className="device-toolbar-row"><button className={`illuminated-control ${output ? 'active-green' : ''}`} disabled={busy} onClick={() => void run(() => send(`${api}/output`, 'POST', { enabled: !output }))}><Power size={15} /> OUTPUT {output ? 'ON' : 'OFF'}</button><button className="instrument-action" disabled={busy} onClick={() => void run(() => send(`${api}/measure`, 'GET'))}><RefreshCw size={14} /> MEASURE</button><span className="terminal-reference"><i className="terminal-red" /> + <i className="terminal-black" /> − <b>+S</b> / <b>−S</b></span></div>
           <div className="instrument-knob-row psu-knobs">
-            <RotaryKnob label="Voltage Setpoint" value={voltage} min={0} max={12} step={0.01} accent="#ffca6b" format={(value) => `${number(value)} V`} onChange={editNumber(setVoltage)} />
-            <RotaryKnob label="Current Limit" value={current} min={0} max={1} step={0.01} accent="#79cfff" format={(value) => `${number(value)} A`} onChange={editNumber(setCurrent)} />
+            <RotaryKnob editable label="Voltage Setpoint" value={voltage} min={0} max={12} step={0.01} accent="#ffca6b" format={(value) => `${number(value)} V`} onChange={editNumber(setVoltage)} />
+            <RotaryKnob editable label="Current Limit" value={current} min={0} max={1} step={0.01} accent="#79cfff" format={(value) => `${number(value)} A`} onChange={editNumber(setCurrent)} />
           </div>
           <div className="device-toolbar-row psu-numeric-settings"><label className="instrument-field">Voltage numeric setpoint · V<input type="number" min="0" max="12" step="0.01" value={voltage} onChange={(event) => { setVoltage(Number(event.target.value)); setSettingsDirty(true) }} /></label><label className="instrument-field">Current limit numeric · A<input type="number" min="0" max="1" step="0.01" value={current} onChange={(event) => { setCurrent(Number(event.target.value)); setSettingsDirty(true) }} /></label></div>
           <div className="device-toolbar-row device-settings-footer"><button className="instrument-action accent-action" disabled={busy} onClick={() => void run(() => send(`${api}/configure`, 'POST', { voltage_v: voltage, current_limit_a: current, ovp_enabled: ovpEnabled, ovp_level_v: ovpLevel, ocp_enabled: ocpEnabled }), () => setSettingsDirty(false))}><Settings2 size={14} /> APPLY OUTPUT SETTINGS</button><button className="instrument-action" disabled={busy} onClick={() => void run(() => send(`${api}/state`, 'GET'), () => setSettingsDirty(false))}><RefreshCw size={14} /> SYNC</button></div>
@@ -231,10 +263,10 @@ export default function MultiInstrumentPanel({ device }: Props) {
   const modeName = dmmFunction === 'DCV' ? 'DC Voltage' : 'Resistance 2-Wire'
   const dmmUnits = dmmFunction === 'DCV' ? 'V' : 'Ω'
   const maxValue = dmmFunction === 'DCV' ? 100 : 1_000_000
-  return <InstrumentChassis device={device} error={error}>
+  return <InstrumentChassis device={device} error={error} fixLabel={quickFix?.label} onFix={applyQuickFix}>
     <div className="instrument-display dmm-display">
       <div className="device-screen-heading"><span>34461A · TRUEVOLT · 6½ DIGIT</span><span>{modeName.toUpperCase()}</span><span className={dmmRunning ? 'screen-on' : 'screen-off'}>{triggerMode === 'HOLD' ? 'HOLD' : triggerMode === 'SINGLE' ? 'SINGLE TRIGGER' : dmmRunning ? 'AUTO TRIGGER' : 'STOPPED'}</span></div>
-      <div className="dmm-screen-readout"><span>{dmmValue == null ? 'No signal' : number(dmmValue)}</span><i>{dmmValue == null ? '' : dmmUnits}</i></div>
+      <div className="dmm-screen-readout"><span>{dmmValue == null ? (dmmOverload ? 'OVERLOAD' : 'No signal') : number(dmmValue)}</span><i>{dmmValue == null ? '' : dmmUnits}</i></div>
       <div className="dmm-screen-footer"><span>RANGE · {dmmRange === 'AUTO' ? 'AUTO' : `${number(Number(dmmRange))} ${dmmUnits}`}</span><span>APERTURE · {number(nplc)} NPLC</span><span>AUTO ZERO · {autoZero ? 'ON' : 'OFF'}</span><span>INPUT Z · {dmmFunction === 'DCV' ? '10 MΩ' : '2-WIRE'}</span></div>
     </div>
     <div className="dmm-trend-section">
@@ -255,11 +287,11 @@ export default function MultiInstrumentPanel({ device }: Props) {
   </InstrumentChassis>
 }
 
-function InstrumentChassis({ device, children, error }: { device: DeviceSnapshot; children: ReactNode; error: string }) {
+function InstrumentChassis({ device, children, error, fixLabel, onFix }: { device: DeviceSnapshot; children: ReactNode; error: string; fixLabel?: string; onFix?: () => void }) {
   return <section className="instrument-chassis panel-shell">
     <div className="instrument-chassis-header"><div><div className="eyebrow">Keysight instrument console · {device.backend}</div><h2><Activity size={17} />{device.model}</h2><code>{device.device_id} · {device.identity ?? 'Identity pending'}</code></div><span className={`aux-status ${device.connected ? 'online' : 'offline'}`}><i />{device.connected ? 'ONLINE' : 'OFFLINE'}</span></div>
     <div className="instrument-chassis-content">{children}</div>
-    {error && <p className="aux-error" role="alert">{error}</p>}
+    {error && <p className="aux-error" role="alert">{error}{fixLabel && onFix && <button type="button" className="quick-fix" onClick={onFix}>{fixLabel}</button>}</p>}
     {device.error && <p className="aux-error" role="status">{device.error}</p>}
   </section>
 }

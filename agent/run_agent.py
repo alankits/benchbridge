@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from openai import AsyncOpenAI, RateLimitError
+from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, RateLimitError
 from agent.config import load_project_env
 
 load_project_env()
@@ -50,26 +50,33 @@ omit an executed call ID, invent measurements, or invent call identifiers. Do no
 numeric operating limits; use bench_status and tool refusals to learn what is
 allowed. Cite only call IDs actually returned by tools, and mention a tool action
 in the report only if that tool was actually called. Keep the final report concise
-and distinguish measurements from observations. Do not enable Gen Out unless the
-user explicitly asks for generated output. Batch independent read-only measurements
-and screenshot requests in the same tool-call turn. For characterization, request
+and distinguish measurements from observations. "Gen Out" means the oscilloscope's
+built-in waveform generator and maps to scope_wgen; the external Keysight 33522B
+maps to fgen_* tools. A request such as "Set Gen Out: 2 kHz, 2 Vpp sine" authorizes
+configuring the built-in generator. Keep its output OFF unless the user explicitly
+asks to turn it ON. Batch independent read-only measurements and screenshot requests
+in the same tool-call turn. For characterization, request
 frequency, vpp, vrms, and mean together. Avoid repeated measurements unless asked.
 Discover instruments with bench_devices before calling PSU, DMM, or function
 generator tools. Use their device_id exactly as returned; never assume a
-configured source output is safe to enable. For requested source changes,
-first disable any conflicting active source, confirm it is off, then configure
-and enable the requested source. Before dispatching a batch, check that the
-requested final states are mutually compatible. DMM RES and any enabled source
-cannot coexist. If a request asks for both DMM RES and source output ON, treat
-RES as the priority final state: configure the source with its output OFF,
-disable and verify every active source, configure RES, and report the requested
-source ON as refused because the final states conflict. Do not briefly enable
-a source and then turn it off to satisfy this combination. If a source is
-unreachable or its OFF state cannot be verified, do not configure RES or enable
-another source; report the interlock refusal. A refused setting does not imply
-that a previously active output was disabled: explicitly call the appropriate
-output tool with enabled=false when needed for a safe requested transition, and
-report that action with its call ID. Out-of-range settings must remain refused;
+configured source output is safe to enable. Read the active source policy from
+session bench_status.limits.bench.allow_simultaneous_sources and its wiring
+description. When false, only one source output may be active; when true, the
+configured isolated multi-source wiring permits simultaneous PSU, FGEN, and
+scope WaveGen outputs. Do not disable another source merely because one is
+active when the policy permits concurrency. In either policy, DMM RES and any
+enabled source cannot coexist. Under single_source, when the requested final
+state calls for a different source, turn the conflicting output off and verify
+it before enabling the requested source; otherwise report the conflict without
+changing an unrequested output. If a request asks for both DMM RES and source
+output ON, treat RES as the priority final state: disable and verify every
+active source, configure RES, and report the requested source ON as refused
+because the final states conflict. Do not briefly enable a source and then turn
+it off to satisfy this combination. If a source is unreachable or its OFF state
+cannot be verified, do not configure RES; report the interlock refusal. A
+refused setting does not imply that a previously active output was disabled:
+explicitly call the appropriate output tool with enabled=false when needed for
+a safe requested transition, and report that action with its call ID. Out-of-range settings must remain refused;
 do not substitute a nearby value without the user's instruction. Resistance
 mode requires every source to be off and verified; do not attempt it while any
 source is active or unreachable. Once an output enable is refused because DMM
@@ -94,7 +101,12 @@ coupling is DC or AC; slope is
 POS, NEG, or EITH. Acquisition types are NORM, PEAK, AVER, or HRES; trigger
 sweep is AUTO or NORM; math operations are ADD, SUBT, or MULT. Scope timebase
 arguments are seconds per division: convert units exactly (500 us/div = 0.0005,
-500 ms/div = 0.5, 1 ms/div = 0.001). After a successful setting, do not repeat
+500 ms/div = 0.5, 1 ms/div = 0.001). All other numeric arguments are SI base
+units too: 200 mVpp -> vpp=0.2, 2 kHz -> freq_hz=2000, 50 mA -> current_limit_a=0.05,
+1.2 V -> voltage_v=1.2. psu_output and fgen_output always need enabled=true or
+enabled=false. Never disable OVP or OCP unless the user asks. In the report, describe
+actions you just performed in past tense ("turned the output on"); say "already" only
+when no change was made. After a successful setting, do not repeat
 the identical write; report the confirmed value. Before finalizing,
 check that every executed call ID appears in the final response as [call_id: N].
 If any are missing, add a compact footer in this form: Executed calls:
@@ -108,12 +120,18 @@ async def create_chat_completion_with_retry(
     sleep: Any = asyncio.sleep,
     **kwargs: Any,
 ) -> Any:
-    """Retry provider rate limits twice with bounded exponential backoff."""
+    """Retry rate limits and dropped connections twice with bounded backoff.
+
+    A local provider such as Ollama can restart mid-session ("Server
+    disconnected without sending a response"); retrying lets the restarted
+    server answer. Timeouts are not retried so a slow model cannot stretch a
+    chat turn past its deadline.
+    """
     for attempt in range(len(retry_delays) + 1):
         try:
             return await client.chat.completions.create(**kwargs)
-        except RateLimitError:
-            if attempt >= len(retry_delays):
+        except (RateLimitError, APIConnectionError) as exc:
+            if isinstance(exc, APITimeoutError) or attempt >= len(retry_delays):
                 raise
             await sleep(retry_delays[attempt])
     raise AssertionError("unreachable")

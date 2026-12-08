@@ -1,3 +1,8 @@
+bench:
+  # This bench uses separate DUT ports for the supply rail and signal inputs.
+  allow_simultaneous_sources: true
+  wiring_description: "Multi-source bench: PSU, FGEN, and scope WaveGen may drive their separate DUT ports concurrently. Verify connections before enabling outputs."
+
 scope:
   valid_channels: [1, 2, 3, 4]
   max_waveform_points: 1000

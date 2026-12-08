@@ -8,6 +8,8 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from .units import normalize_fgen_load, parse_dmm_range
+
 
 class SafetyRefusalError(Exception):
     """Raised when a requested tool argument exceeds the configured limits."""
@@ -113,11 +115,33 @@ class SafetyValidator:
             loaded: Any = yaml.safe_load(stream)
         if not isinstance(loaded, dict) or not isinstance(loaded.get("scope"), dict):
             raise ValueError(f"Invalid scope limits configuration: {self._limits_path}")
+        bench = loaded.get("bench", {})
+        if not isinstance(bench, dict):
+            raise ValueError(f"Invalid bench safety configuration: {self._limits_path}")
+        allow_simultaneous = bench.get("allow_simultaneous_sources", False)
+        if not isinstance(allow_simultaneous, bool):
+            raise ValueError("bench.allow_simultaneous_sources must be a YAML boolean")
         self._limits: dict[str, Any] = loaded
 
     def get_limits(self) -> dict[str, Any]:
         """Return a copy so callers cannot mutate the loaded configuration."""
         return deepcopy(self._limits)
+
+    def get_source_policy(self) -> dict[str, Any]:
+        """Return validated bench wiring policy, defaulting safely to single-source."""
+        bench = self._limits.get("bench", {})
+        allow_simultaneous = bool(bench.get("allow_simultaneous_sources", False))
+        return {
+            "allow_simultaneous_sources": allow_simultaneous,
+            "mode": "multi_source" if allow_simultaneous else "single_source",
+            "wiring_description": str(bench.get(
+                "wiring_description",
+                "Simultaneous source outputs are disabled by the bench policy." if not allow_simultaneous
+                else "Simultaneous source outputs are enabled by the bench wiring policy.",
+            )),
+            "source_ids": ["psu", "fgen", "scope"],
+            "dmm_resistance_requires_all_sources_off": True,
+        }
 
     def _validate_channel(self, channel: int) -> None:
         allowed = self._limits["scope"]["valid_channels"]
@@ -281,9 +305,23 @@ class SafetyValidator:
         self._range("phase_deg", phase_deg, device_limits["min_phase_deg"], device_limits["max_phase_deg"], "degrees")
         if normalized in {"SQU", "RAMP", "PULS"}:
             self._range("duty_cycle", duty_cycle, device_limits["min_duty_cycle"], device_limits["max_duty_cycle"], "%")
-        normalized_load = load.upper()
+        try:
+            normalized_load = normalize_fgen_load(load)
+        except ValueError as exc:
+            raise SafetyRefusalError(str(exc)) from exc
         allowed_loads = [str(value).upper() for value in device_limits["allowed_loads"]]
-        if normalized_load not in allowed_loads:
+        load_allowed = normalized_load in allowed_loads
+        if not load_allowed:
+            try:
+                requested_load = float(normalized_load)
+                load_allowed = any(
+                    math.isclose(requested_load, float(allowed), rel_tol=1e-12, abs_tol=1e-12)
+                    for allowed in allowed_loads
+                    if allowed != "INF"
+                )
+            except ValueError:
+                load_allowed = False
+        if not load_allowed:
             raise SafetyRefusalError(f"Requested load={load!r}; allowed output loads from limits.yaml: {allowed_loads}")
 
     def validate_dmm_function(self, device_limits: dict[str, Any], function: str) -> None:
@@ -294,9 +332,10 @@ class SafetyValidator:
     def validate_dmm_settings(self, device_limits: dict[str, Any], function: str, range_value: str | float,
                               nplc: float, trigger: str, null_offset_v: float) -> None:
         self.validate_dmm_function(device_limits, function)
-        if str(range_value).upper() != "AUTO":
+        parsed_range = parse_dmm_range(range_value, function)
+        if parsed_range != "AUTO":
             maximum = device_limits["max_voltage_v"] if function == "DCV" else device_limits["max_resistance_ohm"]
-            self._range("range", float(range_value), 0.001, maximum,
+            self._range("range", parsed_range, 0.001, maximum,
                         "V" if function == "DCV" else "ohm")
         if nplc not in device_limits["allowed_nplc"]:
             raise SafetyRefusalError(f"Requested NPLC={nplc}; allowed values from limits.yaml: {device_limits['allowed_nplc']}")

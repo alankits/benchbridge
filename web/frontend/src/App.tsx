@@ -9,6 +9,7 @@ import {
 import ScopeControls, { measurementLabel, type ActiveMeasurement } from './instrument/ScopeControls'
 import ScopeDisplay from './instrument/ScopeDisplay'
 import MultiInstrumentPanel from './instrument/MultiInstrumentPanel'
+import SafetyGuidePanel from './instrument/SafetyGuidePanel'
 import { formatMeasurementValue, type LocalCommand, type ScopeState } from './instrument/scopeModel'
 import { useInstrumentSync, type DeviceSnapshot } from './instrument/useInstrumentSync'
 import { scopeApi, type MeasurementQuantity, type ScopeCommand } from './instrument/scopeApi'
@@ -124,7 +125,7 @@ function App() {
   const [screenshotTime, setScreenshotTime] = useState<string | undefined>()
   const [pollingEnabled, setPollingEnabled] = useState(false)
   const [activeMeasurements, setActiveMeasurements] = useState<ActiveMeasurement[]>([])
-  const [drawer, setDrawer] = useState<'chat' | 'audit' | null>(null)
+  const [drawer, setDrawer] = useState<'chat' | 'audit' | 'guide' | null>(null)
   const instrument = useInstrumentSync(pollingEnabled)
   const updateScreenshot = useCallback((url: string) => {
     setLastScreenshot(url)
@@ -311,11 +312,12 @@ function App() {
           <div className="header-segmented">
             <button className={drawer === 'chat' ? 'active' : ''} onClick={() => setDrawer(drawer === 'chat' ? null : 'chat')}><MessageSquareText size={13} /> Bench Chat</button>
             <button className={drawer === 'audit' ? 'active' : ''} onClick={() => setDrawer(drawer === 'audit' ? null : 'audit')}><TerminalSquare size={13} /> Audit Log</button>
+            <button className={drawer === 'guide' ? 'active' : ''} onClick={() => setDrawer(drawer === 'guide' ? null : 'guide')}><ShieldCheck size={13} /> Issues &amp; Interlocks</button>
           </div>
         </div>
       </header>
 
-      <div className={`workspace ${selectedDevice?.type !== 'oscilloscope' ? 'auxiliary-workspace' : ''}`}>
+      {drawer === 'guide' ? <SafetyGuidePanel /> : <div className={`workspace ${selectedDevice?.type !== 'oscilloscope' ? 'auxiliary-workspace' : ''}`}>
         {selectedDevice?.type === 'oscilloscope' && <ScopeControls state={scopeState} mutate={mutateScope} pending={localPending || debouncePending} measurements={activeMeasurements} onAddMeasurement={addMeasurement} onClearMeasurements={clearMeasurements} />}
 
         <div className="instrument-main">
@@ -404,7 +406,7 @@ function App() {
           </div>
         </section>
 
-      </div>
+      </div>}
 
       {expandedImage && screenshot && <div className="image-overlay" onClick={() => setExpandedImage(false)} role="presentation">
         <div className="image-modal" onClick={(event) => event.stopPropagation()}>
@@ -413,7 +415,12 @@ function App() {
           <img src={screenshot} alt="Expanded oscilloscope screenshot" />
         </div>
       </div>}
-      {instrument.toast && <div className="instrument-toast" role="alert"><span>{instrument.toast.message}</span><button onClick={instrument.clearToast} aria-label="Dismiss error">×</button></div>}
+      {instrument.toast && <div className="instrument-toast" role="alert"><span>{instrument.toast.message}</span>
+        {/configured for resistance/i.test(instrument.toast.message) && <button className="quick-fix" onClick={() => {
+          void fetch('/api/v1/dmm/dmm/configure', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ function: 'DCV', range_value: 'AUTO' }) })
+            .then((response) => { if (response.ok) instrument.clearToast() })
+        }}>Switch DMM to DCV</button>}
+        <button onClick={instrument.clearToast} aria-label="Dismiss error">×</button></div>}
     </main>
   )
 }

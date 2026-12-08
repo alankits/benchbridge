@@ -17,6 +17,117 @@ def test_expected_mcp_tools_are_in_sync():
     assert "scope_read_state" in SERVER_EXPECTED_TOOLS
 
 
+def test_scope_only_prompt_excludes_other_devices_and_unrequested_setup_tools():
+    tools = [{"function": {"name": name}} for name in api.EXPECTED_TOOLS]
+    selected = {tool["function"]["name"] for tool in api._tools_for_chat_prompt(tools, "Auto Scale & characterise CH1")}
+    assert "scope_autoscale" in selected
+    assert "scope_measure" in selected
+    assert "scope_screenshot" in selected
+    assert not any(name.startswith(("psu_", "fgen_", "dmm_")) for name in selected)
+    assert "scope_setup_slot" not in selected
+
+
+def test_gen_out_alias_routes_to_scope_wavegen_and_is_authorized_as_configuration():
+    tools = [{"function": {"name": name}} for name in api.EXPECTED_TOOLS]
+    prompt = "Set Gen Out: 2 kHz, 2 Vpp sine"
+    selected = {tool["function"]["name"] for tool in api._tools_for_chat_prompt(tools, prompt)}
+    assert "scope_wgen" in selected
+    assert not any(name.startswith(("fgen_", "psu_", "dmm_")) for name in selected)
+    assert api._user_authorized_control("scope_wgen", {"enabled": False}, prompt)
+    assert not api._user_requests_scope_wgen_enabled(prompt)
+    assert api._user_requests_scope_wgen_enabled("Turn Gen Out ON")
+    assert api._user_requests_scope_wgen_enabled("Enable Gen Out")
+
+
+def test_gen_out_llm_configuration_applies_without_implicit_output_enable(monkeypatch, tmp_path):
+    db_path = tmp_path / "gen-out-intent.db"
+    monkeypatch.setattr(api, "DB_PATH", db_path)
+    service = create_server(backend="sim", db_path=str(db_path))
+    proposed = SimpleNamespace(
+        id="gen-out-call",
+        function=SimpleNamespace(name="scope_wgen", arguments=json.dumps({
+            "enabled": True, "function": "SIN", "freq_hz": 2000, "vpp": 2.0, "offset_v": 0.0,
+        })),
+    )
+
+    class ToolMessage:
+        content = None
+        tool_calls = [proposed]
+        def model_dump(self, **_kwargs):
+            return {"role": "assistant", "content": None, "tool_calls": []}
+
+    class FinalMessage:
+        content = "Configured Gen Out."
+        tool_calls = None
+
+    class Completions:
+        count = 0
+        async def create(self, **_kwargs):
+            self.count += 1
+            message = ToolMessage() if self.count == 1 else FinalMessage()
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    class SimSession:
+        async def call_tool(self, name, args):
+            return SimpleNamespace(structuredContent=getattr(service, name)(**args))
+
+    old = (api.runtime.session, api.runtime.client, api.runtime.history,
+           api.runtime.session_context, api.runtime.status_call_id, api.runtime.tools,
+           api.runtime.executed_call_ids)
+    api.runtime.session = SimSession()
+    api.runtime.client = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+    api.runtime.history = [{"role": "system", "content": api.SYSTEM_PROMPT}]
+    api.runtime.session_context = {"role": "system", "content": "sim status"}
+    api.runtime.status_call_id = None
+    api.runtime.tools = [{"function": {"name": "scope_wgen"}}]
+    api.runtime.executed_call_ids = set()
+    api.runtime.broker.state = service.bench_status()["state"]
+    api.runtime.broker.connected = True
+
+    async def run():
+        try:
+            result = await api.runtime.chat("Set Gen Out: 2 kHz, 2 Vpp sine")
+            assert result["citation_check"]["passed"] is True
+            assert len(result["tool_calls"]) == 1
+            assert result["tool_calls"][0]["status"] == "ok"
+            state = service.bench_status()["state"]["wgen"]
+            assert state["freq_hz"] == 2000
+            assert state["vpp"] == 2.0
+            assert state["enabled"] is False
+        finally:
+            (api.runtime.session, api.runtime.client, api.runtime.history,
+             api.runtime.session_context, api.runtime.status_call_id, api.runtime.tools,
+             api.runtime.executed_call_ids) = old
+
+    try:
+        asyncio.run(run())
+    finally:
+        service.close()
+
+
+def test_fgen_high_z_alias_is_accepted_by_api_schema():
+    assert api.FgenConfigureRequest(load="HIGH").load == "HIGH"
+    assert api.FgenConfigureRequest(load="High-Z").load == "High-Z"
+
+
+def test_multi_instrument_prompt_keeps_full_tool_registry():
+    tools = [{"function": {"name": name}} for name in api.EXPECTED_TOOLS]
+    assert api._tools_for_chat_prompt(tools, "Set PSU output and measure scope CH1") == tools
+
+
+def test_characterization_summary_reports_measured_values_and_no_signal_with_citations():
+    summary = api._measurement_summary("Auto Scale & characterise CH1", [
+        {"call_id": 42, "tool": "scope_measure", "result": {
+            "data": {"channel": 1, "quantity": "vpp", "value": 0.6, "unit": "V"},
+        }},
+        {"call_id": 43, "tool": "scope_measure", "result": {
+            "data": {"channel": 1, "quantity": "frequency", "value": None, "unit": "Hz"},
+        }},
+    ])
+    assert "CH1 Vpp: 0.6 V [call_id: 42]" in summary
+    assert "CH1 frequency: No signal [call_id: 43]" in summary
+
+
 def test_sim_scope_state_read_is_recorded_and_returns_full_state(tmp_path):
     service = create_server(backend="sim", db_path=str(tmp_path / "state.db"))
     try:
@@ -60,7 +171,7 @@ def test_llm_multi_tool_turn_updates_shadow_audit_broadcast_and_citations(monkey
             return {"role": "assistant", "content": None, "tool_calls": []}
 
     class FinalMessage:
-        content = "Set CH1 to 0.5 V/div, moved the horizontal position, and selected averaging."
+        content = "Earlier measurement [call_id: 9001] remains relevant. Set CH1 to 0.5 V/div, moved the horizontal position, and selected averaging."
         tool_calls = None
 
     class Completions:
@@ -80,12 +191,13 @@ def test_llm_multi_tool_turn_updates_shadow_audit_broadcast_and_citations(monkey
     listener = Listener()
     completions = Completions()
     old = (api.runtime.session, api.runtime.client, api.runtime.history,
-           api.runtime.session_context, api.runtime.status_call_id)
+           api.runtime.session_context, api.runtime.status_call_id, api.runtime.executed_call_ids)
     api.runtime.session = SimSession()
     api.runtime.client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
     api.runtime.history = [{"role": "system", "content": api.SYSTEM_PROMPT}, {"role": "system", "content": "sim status"}]
     api.runtime.session_context = {"role": "system", "content": "sim status"}
     api.runtime.status_call_id = None
+    api.runtime.executed_call_ids = {9001}
     api.runtime.broker.state = service.bench_status()["state"]
     api.runtime.broker.connected = True
     api.runtime.websocket_clients.add(listener)
@@ -106,7 +218,7 @@ def test_llm_multi_tool_turn_updates_shadow_audit_broadcast_and_citations(monkey
         finally:
             api.runtime.websocket_clients.discard(listener)
             api.runtime.session, api.runtime.client, api.runtime.history, \
-                api.runtime.session_context, api.runtime.status_call_id = old
+                api.runtime.session_context, api.runtime.status_call_id, api.runtime.executed_call_ids = old
 
     try:
         asyncio.run(run())
@@ -118,6 +230,110 @@ def test_llm_multi_tool_turn_updates_shadow_audit_broadcast_and_citations(monkey
         assert set(rows) == {(name, "llm") for name, _args in tool_specs}
     finally:
         service.close()
+
+
+def test_read_only_prompt_cannot_execute_model_invented_control_tools(monkeypatch, tmp_path):
+    db_path = tmp_path / "read-only-chat.db"
+    monkeypatch.setattr(api, "DB_PATH", db_path)
+    service = create_server(backend="sim", db_path=str(db_path))
+
+    class SimSession:
+        async def call_tool(self, name, args):
+            return SimpleNamespace(structuredContent=getattr(service, name)(**args))
+
+    proposed_calls = [
+        ("bench_devices", {}),
+        ("psu_output", {"device_id": "psu", "enabled": True}),
+        ("fgen_configure", {"device_id": "fgen", "function": "SIN", "freq_hz": 1000, "vpp": 1.0}),
+    ]
+    calls = [SimpleNamespace(
+        id=f"unsafe-call-{index}",
+        function=SimpleNamespace(name=name, arguments=json.dumps(args)),
+    ) for index, (name, args) in enumerate(proposed_calls)]
+
+    class ToolMessage:
+        content = None
+        tool_calls = calls
+        def model_dump(self, **_kwargs): return {"role": "assistant", "content": None, "tool_calls": []}
+
+    class FinalMessage:
+        content = "<tool_call>{\"name\":\"dmm_state\"}</tool_call>"
+        tool_calls = None
+
+    class Completions:
+        count = 0
+        async def create(self, **_kwargs):
+            self.count += 1
+            message = ToolMessage() if self.count == 1 else FinalMessage()
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    old = (api.runtime.session, api.runtime.client, api.runtime.history,
+           api.runtime.session_context, api.runtime.status_call_id,
+           api.runtime.status, api.runtime.executed_call_ids)
+    api.runtime.session = SimSession()
+    api.runtime.client = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+    api.runtime.history = [{"role": "system", "content": api.SYSTEM_PROMPT}]
+    api.runtime.session_context = {"role": "system", "content": "sim status"}
+    api.runtime.status = service.bench_status()
+    api.runtime.status_call_id = None
+    api.runtime.executed_call_ids = set()
+
+    async def run():
+        try:
+            result = await api.runtime.chat("Hello. Which instruments are connected? Do not change any settings.")
+            assert "<tool_call>" not in result["reply"]
+            assert all(call["status"] == "refused" for call in result["tool_calls"] if call["tool"] != "bench_devices")
+            assert service.device_drivers["psu"].output_enabled is False
+            assert service.device_drivers["fgen"].output_enabled is False
+            assert service.device_drivers["fgen"].channels[1]["freq_hz"] == 1000.0
+            assert result["citation_check"]["passed"] is True
+            with sqlite3.connect(db_path) as connection:
+                rows = connection.execute(
+                    "SELECT tool, device_id, source, status FROM calls WHERE source='llm' ORDER BY id"
+                ).fetchall()
+            assert rows and all(
+                source == "llm" and status == ("ok" if tool == "bench_devices" else "refused")
+                for tool, _device, source, status in rows
+            )
+        finally:
+            api.runtime.session, api.runtime.client, api.runtime.history, \
+                api.runtime.session_context, api.runtime.status_call_id, \
+                api.runtime.status, api.runtime.executed_call_ids = old
+
+    try:
+        asyncio.run(run())
+    finally:
+        service.close()
+
+
+def test_simple_chat_without_tool_calls_does_not_fail_citation_check():
+    class FinalMessage:
+        content = "BenchBridge can answer questions without changing instrument settings."
+        tool_calls = None
+
+    class Completions:
+        async def create(self, **_kwargs):
+            return SimpleNamespace(choices=[SimpleNamespace(message=FinalMessage())])
+
+    old = (api.runtime.session, api.runtime.client, api.runtime.history,
+           api.runtime.session_context, api.runtime.status_call_id, api.runtime.executed_call_ids)
+    api.runtime.session = object()
+    api.runtime.client = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+    api.runtime.history = [{"role": "system", "content": api.SYSTEM_PROMPT}]
+    api.runtime.session_context = {"role": "system", "content": "sim status"}
+    api.runtime.status_call_id = None
+    api.runtime.executed_call_ids = set()
+    try:
+        result = asyncio.run(api.runtime.chat("Hello, what can you help with?"))
+        assert result["reply"] == FinalMessage.content
+        assert result["tool_calls"] == []
+        assert result["citation_check"] == {
+            "passed": True,
+            "details": "No instrument tool calls were made; citations were not required.",
+        }
+    finally:
+        api.runtime.session, api.runtime.client, api.runtime.history, \
+            api.runtime.session_context, api.runtime.status_call_id, api.runtime.executed_call_ids = old
 
 
 def test_single_llm_turn_updates_all_four_devices(monkeypatch, tmp_path):
@@ -183,7 +399,7 @@ def test_single_llm_turn_updates_all_four_devices(monkeypatch, tmp_path):
 
     async def run():
         try:
-            result = await api.runtime.chat("Set scope CH1 to 0.5 V/div, timebase 1 ms/div, trigger at 0.5 V, and measure frequency. Set PSU to 4 V and 250 mA with its output off. Set the function generator to a 2 kHz, 1.5 Vpp sine and enable channel 1. Configure the DMM for DC voltage on the 10 V range and read it.")
+            result = await api.runtime.chat("Set scope CH1 to 0.5 V/div, timebase 1 ms/div, trigger at 0.5 V, run the scope acquisition, and measure frequency. Set PSU to 4 V and 250 mA with its output off. Set the function generator to a 2 kHz, 1.5 Vpp sine and enable channel 1. Configure the DMM for DC voltage on the 10 V range and read it.")
             await asyncio.sleep(0.02)
             assert result["citation_check"]["passed"] is True
             assert len(result["tool_calls"]) == len(tool_specs)
@@ -310,7 +526,8 @@ def test_llm_multi_device_prompt_returns_limit_and_source_interlock_refusals(mon
             assert api.runtime.broker.state["timebase_s"] == 0.0005
             assert "0.0 to 12.0 V" in result["tool_calls"][4]["result"]["reason"]
             assert "DMM is configured for resistance" in result["tool_calls"][9]["result"]["reason"]
-            assert "DMM RES and any enabled source" in api.SYSTEM_PROMPT
+            assert "allow_simultaneous_sources" in api.SYSTEM_PROMPT
+            assert "DMM RES and any" in api.SYSTEM_PROMPT
         finally:
             api.runtime.session, api.runtime.client, api.runtime.history, \
                 api.runtime.session_context, api.runtime.status_call_id = old
@@ -541,3 +758,36 @@ def test_chat_returns_structured_rate_limit_json(monkeypatch):
     assert body["error"]["code"] == "llm_rate_limited"
     assert body["error"]["retryable"] is True
     assert body["error"]["retries"] == 2
+
+
+def test_chat_times_out_cleanly_when_model_never_finishes(monkeypatch):
+    class Completions:
+        async def create(self, **_kwargs):
+            await asyncio.sleep(1)
+
+    class Session:
+        pass
+
+    old = (api.runtime.session, api.runtime.client, api.runtime.history,
+           api.runtime.session_context)
+    api.runtime.session = Session()
+    api.runtime.client = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+    api.runtime.history = [
+        {"role": "system", "content": api.SYSTEM_PROMPT},
+        {"role": "system", "content": "sim status"},
+    ]
+    api.runtime.session_context = {"role": "system", "content": "sim status"}
+    monkeypatch.setattr(api, "LLM_REQUEST_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(api, "LLM_CHAT_TIMEOUT_SECONDS", 0.01)
+
+    async def run():
+        try:
+            result = await api.runtime.chat("Auto Scale and characterize CH1")
+            assert "did not finish generating" in result["reply"]
+            assert result["tool_calls"] == []
+            assert result["citation_check"]["passed"] is True
+        finally:
+            (api.runtime.session, api.runtime.client, api.runtime.history,
+             api.runtime.session_context) = old
+
+    asyncio.run(run())

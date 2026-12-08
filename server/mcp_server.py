@@ -27,7 +27,7 @@ except (ImportError, ModuleNotFoundError):  # MCP SDK 2 renamed FastMCP to MCPSe
 from data import DataStore
 from drivers.broker import normalize_device_id
 from drivers.factory import create_device_driver, get_scope, load_inventory
-from safety import SafetyRefusalError, SafetyValidator
+from safety import SafetyRefusalError, SafetyValidator, normalize_fgen_load, parse_dmm_range
 
 EXPECTED_TOOLS = {
     "bench_status", "scope_read_state", "scope_measure", "scope_clear_measurements", "scope_screenshot", "scope_waveform", "log_note",
@@ -190,6 +190,7 @@ def create_server(
         primary["connected"] = False
         primary["error"] = scope.error
     validator = SafetyValidator()
+    source_policy = validator.get_source_policy()
     store = DataStore(db_path)
     run_id = store.start_run(task="mcp_session", backend=backend, model_name="mcp_client")
     mcp = FastMCP("benchbridge")
@@ -250,8 +251,19 @@ def create_server(
         return active
 
     def require_no_active_source(device_id: str) -> None:
+        dmm_config = device_by_id.get("dmm")
+        if dmm_config and dmm_config.get("enabled", False):
+            try:
+                live_dmm = get_device_driver("dmm", "dmm").read_state()
+                device_states["dmm"].update(live_dmm)
+            except Exception as exc:
+                raise SafetyRefusalError(
+                    f"Cannot verify DMM mode; source output enable refused: {exc}"
+                ) from exc
         if device_states.get("dmm", {}).get("function") == "RES":
-            raise SafetyRefusalError("Cannot enable a source while the DMM is configured for resistance; select DCV or ACV first")
+            raise SafetyRefusalError("Cannot enable a source while the DMM is configured for resistance; switch the DMM to DCV first")
+        if source_policy["allow_simultaneous_sources"]:
+            return
         try:
             live_scope = scope.read_state()
             shadow_state["wgen"].update(live_scope.get("wgen", {}))
@@ -560,7 +572,23 @@ def create_server(
         """Set a channel; coupling must be DC or AC; scale uses configured V/div limits."""
         def operation() -> dict[str, Any]:
             validator.validate_channel_config(channel, scale_v, coupling, enabled, offset_v, probe, bw_limit, invert)
-            return scope.set_channel(channel, scale_v, coupling, enabled, offset_v, probe, bw_limit, invert)
+            effective_probe = float(probe if probe is not None
+                                    else shadow_state.get("channels", {}).get(channel, {}).get("probe", 10.0) or 10.0)
+            if scale_v is not None:
+                # DSOX1000 vertical range is 500 uV/div to 10 V/div at the BNC,
+                # scaled by the probe attenuation.
+                minimum, maximum = 0.0005 * effective_probe, 10.0 * effective_probe
+                if not minimum - 1e-12 <= float(scale_v) <= maximum + 1e-12:
+                    raise SafetyRefusalError(
+                        f"CH{channel} {scale_v:g} V/div is outside the scope's range for a {effective_probe:g}x probe "
+                        f"({minimum:g} to {maximum:g} V/div)."
+                    )
+            try:
+                return scope.set_channel(channel, scale_v, coupling, enabled, offset_v, probe, bw_limit, invert)
+            except RuntimeError as exc:
+                if '-222' in str(exc):
+                    raise SafetyRefusalError(f"The scope rejected the CH{channel} setting as out of range: {exc}") from exc
+                raise
 
         return record(
             "scope_set_channel",
@@ -817,17 +845,19 @@ def create_server(
     def fgen_configure(
         device_id: Annotated[str, Field(min_length=1, description='Canonical ID: "fgen"; FG-001, 33522B, and 33500B are aliases.')] = "fgen",
         function: Literal["SIN", "SQU", "RAMP", "PULS", "NOIS", "DC"] = "SIN",
-        freq_hz: float = 1000.0, vpp: float = 1.0, offset_v: float = 0.0, load: Literal["INF", "50"] = "INF",
+        freq_hz: float = 1000.0, vpp: float = 1.0, offset_v: float = 0.0,
+        load: Annotated[str, Field(description="Load/termination: INF or high impedance/high-Z aliases, or 50 for 50 ohms.")] = "INF",
         channel: Literal[1, 2] = 1, phase_deg: float = 0.0, duty_cycle: float = 50.0,
     ) -> dict[str, Any]:
         """Configure the function generator (device_id defaults to exact inventory ID "fgen"); output stays off."""
         device_id = normalize_device_id(device_id, "fgen")
         def run() -> dict[str, Any]:
             limits = device_limits(device_id, "fgen")
-            validator.validate_fgen(limits, function, freq_hz, vpp, offset_v, load, phase_deg, duty_cycle)
+            normalized_load = normalize_fgen_load(load)
+            validator.validate_fgen(limits, function, freq_hz, vpp, offset_v, normalized_load, phase_deg, duty_cycle)
             with source_interlock:
                 result = get_device_driver(device_id, "fgen").configure(
-                    function, freq_hz, vpp, offset_v, load, channel, phase_deg, duty_cycle,
+                    function, freq_hz, vpp, offset_v, normalized_load, channel, phase_deg, duty_cycle,
                 )
                 device_states[device_id].update(result)
                 return result
@@ -843,6 +873,20 @@ def create_server(
         def run() -> dict[str, Any]:
             with source_interlock:
                 if enabled:
+                    driver = get_device_driver(device_id, "fgen")
+                    state = driver.read_state(channel)
+                    device_states[device_id].update(state)
+                    limits = device_limits(device_id, "fgen")
+                    validator.validate_fgen(
+                        limits,
+                        str(state.get("function", "SIN")),
+                        float(state.get("freq_hz", 0.0)),
+                        float(state.get("vpp", 0.0)),
+                        float(state.get("offset_v", 0.0)),
+                        str(state.get("load", "INF")),
+                        float(state.get("phase_deg", 0.0)),
+                        float(state.get("duty_cycle", 50.0)),
+                    )
                     require_no_active_source(device_id)
                 result = get_device_driver(device_id, "fgen").set_output(enabled, channel)
                 device_states[device_id].update(result)
@@ -860,7 +904,7 @@ def create_server(
     def dmm_configure(
         device_id: Annotated[str, Field(min_length=1, description='Canonical ID: "dmm"; DMM-001 and 34461A are aliases.')] = "dmm",
         function: Literal["DCV", "RES"] = "DCV",
-        range_value: str | float = "AUTO", nplc: float = 1.0, auto_zero: bool = True,
+        range_value: Annotated[str | float, Field(description="Range in volts for DCV or ohms for RES; accepts numeric values or unit strings like '10V', '100mV', '1kohm', or '10k'. Use AUTO for autorange.")] = "AUTO", nplc: float = 1.0, auto_zero: bool = True,
         null_enabled: bool = False, null_offset: float = 0.0,
         trigger_mode: Literal["AUTO", "SINGLE", "HOLD"] = "AUTO",
     ) -> dict[str, Any]:
@@ -868,13 +912,14 @@ def create_server(
         device_id = normalize_device_id(device_id, "dmm")
         def run() -> dict[str, Any]:
             limits = device_limits(device_id, "dmm")
-            validator.validate_dmm_settings(limits, function, range_value, nplc, trigger_mode, null_offset)
+            normalized_range = parse_dmm_range(range_value, function)
+            validator.validate_dmm_settings(limits, function, normalized_range, nplc, trigger_mode, null_offset)
             if function == "RES":
                 with source_interlock:
                     require_sources_off_for_resistance()
-                    return get_device_driver(device_id, "dmm").configure(function, range_value, nplc,
+                    return get_device_driver(device_id, "dmm").configure(function, normalized_range, nplc,
                         auto_zero, null_enabled, null_offset, trigger_mode)
-            return get_device_driver(device_id, "dmm").configure(function, range_value, nplc,
+            return get_device_driver(device_id, "dmm").configure(function, normalized_range, nplc,
                 auto_zero, null_enabled, null_offset, trigger_mode)
         return record("dmm_configure", {"device_id": device_id, "function": function,
                       "range_value": range_value, "nplc": nplc, "auto_zero": auto_zero,
@@ -1028,7 +1073,8 @@ def create_api_proxy_server(api_url: str | None = None) -> Any:
     def fgen_configure(
         device_id: Annotated[str, Field(min_length=1, description='Exact inventory ID "fgen"; aliases FG-001, 33522B, and 33500B are accepted.')]= "fgen",
         function: Literal["SIN", "SQU", "RAMP", "PULS", "NOIS", "DC"] = "SIN",
-        freq_hz: float = 1000.0, vpp: float = 1.0, offset_v: float = 0.0, load: Literal["INF", "50"] = "INF",
+        freq_hz: float = 1000.0, vpp: float = 1.0, offset_v: float = 0.0,
+        load: Annotated[str, Field(description="Load/termination: INF or high impedance/high-Z aliases, or 50 for 50 ohms.")] = "INF",
         channel: Literal[1, 2] = 1, phase_deg: float = 0.0, duty_cycle: float = 50.0,
     ) -> dict[str, Any]:
         """Configure the function generator using canonical device_id "fgen" (default)."""
@@ -1057,7 +1103,7 @@ def create_api_proxy_server(api_url: str | None = None) -> Any:
     @mcp.tool()
     def dmm_configure(device_id: Annotated[str, Field(min_length=1, description='Exact inventory ID "dmm"; aliases DMM-001 and 34461A are accepted.')]= "dmm",
                       function: Literal["DCV", "RES"] = "DCV",
-                      range_value: str | float = "AUTO", nplc: float = 1.0, auto_zero: bool = True,
+                      range_value: Annotated[str | float, Field(description="Range in volts for DCV or ohms for RES; accepts numeric values or unit strings like '10V', '100mV', '1kohm', or '10k'. Use AUTO for autorange.")] = "AUTO", nplc: float = 1.0, auto_zero: bool = True,
                       null_enabled: bool = False, null_offset: float = 0.0,
                       trigger_mode: Literal["AUTO", "SINGLE", "HOLD"] = "AUTO") -> dict[str, Any]:
         """Configure DMM settings using canonical device_id "dmm" (default)."""

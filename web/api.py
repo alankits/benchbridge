@@ -21,11 +21,13 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from openai import AsyncOpenAI, RateLimitError
 from pydantic import BaseModel, Field
+from data import DataStore
 from drivers.broker import InstrumentBroker, normalize_device_id
 from drivers.factory import create_device_driver, device_resource, load_inventory
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from agent.config import load_project_env
+from safety import SafetyValidator, normalize_fgen_load
 
 load_project_env()
 
@@ -52,6 +54,11 @@ BACKEND = os.environ.get("BENCH_BACKEND", "sim")
 MODEL = os.environ.get("LLM_MODEL", "qwen3:8b")
 BASE_URL = os.environ.get("LLM_BASE_URL", "http://localhost:11434/v1")
 API_KEY = os.environ.get("LLM_API_KEY", "ollama")
+LLM_REQUEST_TIMEOUT_SECONDS = max(1.0, float(os.environ.get("LLM_REQUEST_TIMEOUT_SECONDS", "60")))
+LLM_CHAT_TIMEOUT_SECONDS = max(
+    LLM_REQUEST_TIMEOUT_SECONDS,
+    float(os.environ.get("LLM_CHAT_TIMEOUT_SECONDS", "150")),
+)
 
 
 def _user_requests_dmm_resistance(message: str) -> bool:
@@ -78,21 +85,652 @@ def _user_requests_fgen_output_on(message: str) -> bool:
     ))
 
 
+def _tools_for_chat_prompt(tools: list[dict[str, Any]], message: str) -> list[dict[str, Any]]:
+    """Keep scope-only requests from paying for or triggering unrelated tools."""
+    asks_scope = bool(re.search(r"\bscope\b|\boscilloscope\b|\bch\s*[1-4]\b|\bchannel\s*[1-4]\b|\bgen\s*out\b", message, re.I))
+    asks_other_device = bool(re.search(r"\b(?:psu|power\s+supply|fgen|function\s+generator|dmm|multimeter)\b", message, re.I))
+    if not asks_scope or asks_other_device:
+        return tools
+
+    allowed = {
+        "scope_read_state", "scope_measure", "scope_waveform", "scope_screenshot",
+        "scope_autoscale", "scope_set_timebase", "scope_set_channel",
+        "scope_set_trigger", "scope_set_horizontal_position",
+    }
+    if re.search(r"\b(?:run|stop|single)\b", message, re.I):
+        allowed.add("scope_acquire")
+    if re.search(r"\b(?:trigger|edge)\b", message, re.I):
+        allowed.add("scope_set_trigger_sweep")
+    if re.search(r"\bcursor", message, re.I):
+        allowed.add("scope_cursors")
+    if re.search(r"\b(?:default|factory)\s+(?:scope\s+)?setup\b", message, re.I):
+        allowed.add("scope_default_setup")
+    if re.search(r"\b(?:save|store|recall|load)\b.{0,50}\bsetup(?:\s+slot)?\b|\bsetup\s+slot\b", message, re.I):
+        allowed.add("scope_setup_slot")
+    if re.search(r"\b(?:gen\s*out|wavegen|waveform generator output|scope generator)\b", message, re.I):
+        allowed.add("scope_wgen")
+    return [tool for tool in tools if tool.get("function", {}).get("name") in allowed]
+
+
+def _measurement_summary(message: str, calls: list[dict[str, Any]]) -> str:
+    """Ground characterization reports in returned instrument values and call IDs."""
+    if not re.search(r"\bcharacteri[sz]\w*|\bmeasure\w*|\bread\w*", message, re.I):
+        return ""
+    entries = []
+    labels = {"vpp": "Vpp", "vrms": "Vrms", "frequency": "frequency", "mean": "mean", "duty_cycle": "duty cycle"}
+    for call in calls:
+        result = call.get("result")
+        data = result.get("data") if isinstance(result, dict) else None
+        if call.get("tool") != "scope_measure" or not isinstance(data, dict):
+            continue
+        quantity = str(data.get("quantity", "")).lower()
+        if quantity not in labels:
+            continue
+        value = data.get("value")
+        rendered = "No signal" if value is None else f"{value} {data.get('unit', '')}".strip()
+        call_id = call.get("call_id")
+        citation = f" [call_id: {call_id}]" if call_id is not None else ""
+        entries.append(f"CH{data.get('channel', '?')} {labels[quantity]}: {rendered}{citation}")
+    return "Measurements: " + "; ".join(entries) if entries else ""
+
+
+_VALUE_WITH_UNIT = re.compile(
+    r"(?<![\w.])(?P<num>\d+(?:\.\d+)?)\s*(?P<unit>mvpp|vpp|mv|v|ma|ua|µa|μa|a|mhz|khz|hz)\b(?!\s*/)",
+    re.IGNORECASE,
+)
+# Fields whose value must equal the single number the user typed for that
+# instrument; vpp prefers values written as Vpp/mVpp.
+_ENFORCED_FIELDS = {
+    "psu_configure": {"voltage_v": ("voltage",), "current_limit_a": ("current",)},
+    "fgen_configure": {"vpp": ("amplitude", "voltage"), "freq_hz": ("frequency",)},
+    "scope_wgen": {"vpp": ("amplitude", "voltage"), "freq_hz": ("frequency",)},
+}
+_TOOL_FAMILY = {"psu_configure": "psu", "fgen_configure": "fgen", "scope_wgen": "wgen"}
+
+
+def _enforce_typed_values(name: str, args: dict[str, Any], message: str) -> None:
+    """Use the exact value the user typed when a clause names one per field.
+
+    Small models mis-scale units (50 mA -> 0.005, 500 Hz -> 500000). When the
+    clauses about this instrument contain exactly one value of the field's
+    kind, that SI value is applied. Ambiguous prompts are left unchanged.
+    """
+    fields = _ENFORCED_FIELDS.get(name)
+    if not fields:
+        return
+    text = " ".join(clause for clause, _actionable in _device_clauses(message.lower(), _TOOL_FAMILY[name]))
+    if not text:
+        return
+    by_kind: dict[str, list[float]] = {}
+    for match in _VALUE_WITH_UNIT.finditer(text):
+        unit = match.group("unit").lower()
+        kind, scale = _UNIT_KIND[unit]
+        if unit in {"vpp", "mvpp"}:
+            by_kind.setdefault("amplitude", []).append(float(match.group("num")) * scale)
+        by_kind.setdefault(kind, []).append(float(match.group("num")) * scale)
+    if name in {"fgen_configure", "scope_wgen"} and re.search(r"\boffset\b", text):
+        by_kind.pop("voltage", None)  # plain volts may be the offset, not the amplitude
+    for field, kinds in fields.items():
+        for kind in kinds:
+            values = sorted(set(by_kind.get(kind, [])))
+            if values:
+                if len(values) == 1 and field in args:
+                    args[field] = values[0]
+                break
+_UNIT_KIND = {
+    "mvpp": ("voltage", 1e-3), "vpp": ("voltage", 1.0), "mv": ("voltage", 1e-3), "v": ("voltage", 1.0),
+    "ma": ("current", 1e-3), "ua": ("current", 1e-6), "µa": ("current", 1e-6), "μa": ("current", 1e-6),
+    "a": ("current", 1.0), "mhz": ("frequency", 1e6), "khz": ("frequency", 1e3), "hz": ("frequency", 1.0),
+}
+_FIELD_KIND = {
+    "vpp": "voltage", "offset_v": "voltage", "voltage_v": "voltage", "ovp_level_v": "voltage",
+    "current_limit_a": "current", "freq_hz": "frequency",
+}
+_UNIT_CHECKED_TOOLS = {"fgen_configure", "scope_wgen", "psu_configure", "psu_protection"}
+
+
+def _requested_values(message: str) -> dict[str, list[tuple[float, float]]]:
+    """Return explicit prompt values as {kind: [(number as typed, SI value)]}."""
+    found: dict[str, list[tuple[float, float]]] = {}
+    for match in _VALUE_WITH_UNIT.finditer(message):
+        kind, scale = _UNIT_KIND[match.group("unit").lower()]
+        raw = float(match.group("num"))
+        found.setdefault(kind, []).append((raw, raw * scale))
+    return found
+
+
+def _correct_unit_slips(name: str, args: dict[str, Any], requested: dict[str, list[tuple[float, float]]]) -> None:
+    """Fix model arguments that copied a prompt number without its unit prefix.
+
+    "200 mVpp" sent as vpp=200 or "2 kHz" sent as freq_hz=2 is replaced by the
+    SI value the user typed. A value is only rewritten when it matches the
+    typed number exactly and is not itself one of the requested SI values.
+    """
+    if name not in _UNIT_CHECKED_TOOLS:
+        return
+    for field, kind in _FIELD_KIND.items():
+        value = args.get(field)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        candidates = requested.get(kind, [])
+        if any(abs(float(value) - si) <= 1e-9 * max(1.0, abs(si)) for _raw, si in candidates):
+            continue
+        matches = {si for raw, si in candidates
+                   if raw != si and abs(float(value) - raw) <= 1e-9 * max(1.0, abs(raw))}
+        if len(matches) == 1:
+            args[field] = matches.pop()
+
+
+def _infer_output_state(message: str) -> bool | None:
+    """Infer an on/off request when a model omits the required 'enabled' argument."""
+    text = message.lower()
+    wants_on = bool(re.search(r"\b(?:on|enable|enabled|start)\b", text))
+    wants_off = bool(re.search(r"\b(?:off|disable|disabled|stop)\b", text))
+    if wants_on == wants_off:
+        return None
+    return wants_on
+
+
+_PROTECTION_WORDS = re.compile(r"\b(?:ovp|ocp|over-?\s*voltage|over-?\s*current|protection)\b", re.IGNORECASE)
+
+
+def _grounded_summary(message: str, calls: list[dict[str, Any]]) -> list[str]:
+    """Readings, refusals and device status taken directly from tool results."""
+    lines: list[str] = []
+    changes = _change_summary(calls)
+    if changes:
+        lines.append(changes)
+    scope_line = _measurement_summary(message, calls)
+    if scope_line:
+        lines.append(scope_line)
+
+    def latest(tool: str) -> dict[str, Any] | None:
+        for call in reversed(calls):
+            if call.get("tool") == tool and call.get("status") == "ok" and isinstance(call.get("result"), dict):
+                return call
+        return None
+
+    def cite(call: dict[str, Any]) -> str:
+        return f" [call_id: {call['call_id']}]" if call.get("call_id") is not None else ""
+
+    psu_call = latest("psu_measure")
+    if psu_call:
+        data = psu_call["result"].get("data", psu_call["result"])
+        if isinstance(data, dict) and data.get("measured_voltage_v") is not None:
+            regulation = f" ({data['regulation']})" if data.get("regulation") else ""
+            lines.append(f"PSU reading: {float(data['measured_voltage_v']):.4g} V, "
+                         f"{float(data.get('measured_current_a') or 0.0):.4g} A{regulation}{cite(psu_call)}")
+    dmm_call = latest("dmm_read")
+    if dmm_call:
+        data = dmm_call["result"].get("data", dmm_call["result"])
+        if isinstance(data, dict) and data.get("value") is not None:
+            lines.append(f"DMM reading ({data.get('function', '?')}): {float(data['value']):.6g} "
+                         f"{data.get('unit', '')}".rstrip() + cite(dmm_call))
+    devices_call = latest("bench_devices")
+    if devices_call and re.search(r"\b(?:connected|instruments?|devices?|available|online)\b", message, re.IGNORECASE):
+        devices = devices_call["result"].get("devices", [])
+        rendered = [f"{item.get('model', item.get('device_id'))} ({item.get('device_id')}): "
+                    f"{'connected' if item.get('connected') else 'offline'}"
+                    for item in devices if isinstance(item, dict)]
+        if rendered:
+            lines.append("Instruments: " + "; ".join(rendered) + cite(devices_call))
+    for call in calls:
+        result = call.get("result")
+        if call.get("status") != "refused" or not isinstance(result, dict) or result.get("duplicate"):
+            continue
+        reason = str(result.get("reason", ""))
+        if reason.startswith("Control was blocked"):
+            continue
+        lines.append(f"Refused {call.get('tool')}: {reason}{cite(call)}")
+    return lines
+
+
+_OVERWRITE_GUARDED_TOOLS = {"psu_configure", "psu_protection", "fgen_configure", "scope_wgen"}
+
+
+_DEVICE_MENTIONS = {
+    "scope": re.compile(r"\b(?:scope|oscilloscope|timebase|trigger|gen\s*out|wave\s*gen)\b", re.IGNORECASE),
+    "psu": re.compile(r"\b(?:psu|power\s+supply)\b", re.IGNORECASE),
+    "fgen": re.compile(r"\b(?:fgen|function\s+generator|signal\s+generator)\b", re.IGNORECASE),
+    "dmm": re.compile(r"\b(?:dmm|multimeter)\b", re.IGNORECASE),
+}
+_DEVICE_NAMES = {"scope": "oscilloscope", "psu": "power supply", "fgen": "function generator", "dmm": "multimeter"}
+
+
+def _unhandled_devices(message: str, calls: list[dict[str, Any]]) -> list[str]:
+    """Instruments named in the prompt that no tool call has touched this turn."""
+    touched = {call.get("tool", "").split("_", 1)[0] for call in calls}
+    return [device for device, pattern in _DEVICE_MENTIONS.items()
+            if pattern.search(message) and device not in touched]
+
+
+_SCOPE_QUANTITY_WORDS = {
+    "vpp": r"\bvpp\b|peak[\s-]*to[\s-]*peak", "vrms": r"\bv?rms\b", "frequency": r"\bfreq\w*",
+    "period": r"\bperiod\b", "mean": r"\bmean\b|\baverage\s+voltage\b", "max": r"\bmax\w*",
+    "min": r"\bmin(?:imum)?\b", "duty_cycle": r"\bduty\b", "rise_time": r"\brise\b",
+}
+
+
+def _requested_reads(message: str, devices: list[str],
+                     include_actionable: bool = False) -> list[tuple[str, dict[str, Any]]]:
+    """Read-only calls the prompt asks for ("measure CH1 Vpp", "take a reading").
+
+    By default only clauses that ask for nothing but readings are considered;
+    include_actionable also covers "Set CH1 to 1 V/div and measure Vpp".
+    """
+    reads: list[tuple[str, dict[str, Any]]] = []
+    for device in devices:
+        clauses = _device_clauses(message.lower(), device)
+        if not clauses or (not include_actionable and any(actionable for _clause, actionable in clauses)):
+            continue
+        text = " ".join(clause for clause, _actionable in clauses)
+        if not re.search(_READ_WORDS, text):
+            continue
+        if device == "scope":
+            channels = list(dict.fromkeys(int(ch) for ch in re.findall(r"\b(?:ch|channel)\s*([1-4])\b", text))) or [1]
+            quantities = [quantity for quantity, pattern in _SCOPE_QUANTITY_WORDS.items() if re.search(pattern, text)]
+            reads.extend(("scope_measure", {"channel": channel, "quantity": quantity})
+                         for channel in channels for quantity in quantities)
+        elif device == "psu":
+            reads.append(("psu_measure", {"device_id": "psu"}))
+        elif device == "dmm":
+            reads.append(("dmm_read", {"device_id": "dmm"}))
+        elif device == "fgen":
+            reads.append(("fgen_state", {"device_id": "fgen"}))
+    return reads
+
+
+def _requested_scope_trigger(message: str) -> dict[str, Any]:
+    """Explicit trigger settings: 'rising-edge trigger on CH1 at 0.5 V'.
+
+    The trigger phrase may continue over comma-separated parts ("trigger to
+    CH1, level 0.1 V, rising edge") until a part names another setting.
+    """
+    other_setting = re.compile(r"time\s*base|timebase|/\s*div|per\s+div|coupl|measure|read|\b(?:psu|power\s+supply|"
+                               r"fgen|function\s+generator|dmm|multimeter)\b")
+    for sentence in re.split(r"[;!?\n]+|\.(?!\d)", message.lower()):
+        parts = sentence.split(",")
+        start = next((index for index, part in enumerate(parts) if re.search(r"\btrigger\b", part)), None)
+        if start is None:
+            continue
+        segment = parts[start]
+        for part in parts[start + 1:]:
+            if other_setting.search(part):
+                break
+            segment += "," + part
+        found: dict[str, Any] = {}
+        channel = re.search(r"\b(?:ch|channel)\s*([1-4])\b", segment)
+        if channel:
+            found["channel"] = int(channel.group(1))
+        level = re.search(r"\b(?:at|level(?:\s+(?:of|to|at))?|to)\s*(-?\d+(?:\.\d+)?)\s*(mv|v)\b(?!\s*/)", segment)
+        if level:
+            found["level_v"] = float(level.group(1)) * (1e-3 if level.group(2) == "mv" else 1.0)
+        if re.search(r"\b(?:rising|positive|pos)\b", segment):
+            found["slope"] = "POS"
+        elif re.search(r"\b(?:falling|negative|neg)\b", segment):
+            found["slope"] = "NEG"
+        elif re.search(r"\b(?:either|both|any)[\s-]*edges?\b", segment):
+            found["slope"] = "EITH"
+        if found:
+            return found
+    return {}
+
+
+def _requested_channel_couplings(message: str) -> dict[int, str]:
+    """Explicit 'CH1 ... DC coupling' requests."""
+    couplings: dict[int, str] = {}
+    for clause, _actionable in _device_clauses(message.lower(), "scope"):
+        for match in re.finditer(r"\b(?:ch|channel)\s*([1-4])\b[^,;]*?\b(dc|ac)[\s-]*coupl", clause):
+            couplings[int(match.group(1))] = match.group(2).upper()
+    return couplings
+
+
+def _requested_dmm_settings(message: str) -> dict[str, Any]:
+    """Explicit DMM function and range from the clauses that name the DMM."""
+    text = " ".join(clause for clause, _actionable in _device_clauses(message.lower(), "dmm"))
+    found: dict[str, Any] = {}
+    if re.search(r"\b(?:dc\s*v(?:olt(?:age|s)?)?|dcv)\b", text):
+        found["function"] = "DCV"
+    elif re.search(r"\b(?:resistance|ohms?|res)\b", text):
+        found["function"] = "RES"
+    value = re.search(r"\brange(?:_value)?\b\s*(?:of|to|=|:)?\s*(\d+(?:\.\d+)?)\s*(mv|v|kohm|mohm|ohm|k|m)?\b", text) \
+        or re.search(r"\b(\d+(?:\.\d+)?)\s*(mv|v|kohm|mohm|ohm)\s+range\b", text)
+    if value:
+        scale = {"mv": 1e-3, "v": 1.0, "ohm": 1.0, "kohm": 1e3, "k": 1e3, "mohm": 1e6, "m": 1e6}.get(value.group(2) or "", 1.0)
+        found["range_value"] = float(value.group(1)) * scale
+    elif re.search(r"\bauto\s*-?\s*range\b", text):
+        found["range_value"] = "AUTO"
+    return found
+
+
+_READING_TOOLS = {"scope_measure", "scope_waveform", "scope_screenshot", "scope_read_state", "scope_cursors_read",
+                  "psu_measure", "psu_state", "dmm_read", "dmm_state", "fgen_state", "bench_devices", "bench_status"}
+
+
+def _reading_key(name: str, args: dict[str, Any]) -> str | None:
+    """Identity of a reading, ignoring incidental arguments such as point counts."""
+    if name not in _READING_TOOLS:
+        return None
+    parts = [name, str(args.get("device_id", "")), str(args.get("channel", ""))]
+    if name == "scope_measure":
+        parts.append(str(args.get("quantity", "")).lower())
+    return ":".join(parts)
+
+
+def _ok_calls(calls: list[dict[str, Any]], tool: str) -> list[dict[str, Any]]:
+    return [call for call in calls if call.get("tool") == tool and call.get("status") == "ok"]
+
+
+def _missing_requested_calls(message: str, calls: list[dict[str, Any]],
+                             unhandled: list[str]) -> list[tuple[str, dict[str, Any]]]:
+    """Explicit, exactly-parsed requests the model has not carried out this turn."""
+    missing: list[tuple[str, dict[str, Any]]] = []
+    text = message.lower()
+    attempted = {(call.get("tool"), json.dumps(call.get("args", {}), sort_keys=True)) for call in calls}
+
+    def add(tool: str, args: dict[str, Any]) -> None:
+        if (tool, json.dumps(args, sort_keys=True)) not in attempted:
+            missing.append((tool, args))
+
+    # Scope settings with exact values.
+    timebase = _requested_scope_timebase_s(message)
+    if timebase is not None and not _ok_calls(calls, "scope_set_timebase"):
+        add("scope_set_timebase", {"scale_s": timebase})
+    scope_clauses = " ".join(clause for clause, _actionable in _device_clauses(text, "scope"))
+    for channel, scale in _requested_scope_channel_scales_v(message).items():
+        if any(int(call["args"].get("channel", 0)) == channel for call in _ok_calls(calls, "scope_set_channel")):
+            continue
+        args: dict[str, Any] = {"channel": channel, "scale_v": scale}
+        coupling = re.search(rf"\bch\s*{channel}\b[^.;]*?\b(dc|ac)\s+coupl", scope_clauses)
+        if coupling:
+            args["coupling"] = coupling.group(1).upper()
+        add("scope_set_channel", args)
+    trigger = _requested_scope_trigger(message)
+    if trigger and "channel" in trigger and "level_v" in trigger and not _ok_calls(calls, "scope_set_trigger"):
+        add("scope_set_trigger", {"channel": trigger["channel"], "level_v": trigger["level_v"],
+                                  "slope": trigger.get("slope", "POS")})
+    for channel, coupling in _requested_channel_couplings(message).items():
+        channel_calls = [call for call in _ok_calls(calls, "scope_set_channel")
+                         if int(call["args"].get("channel", 0)) == channel]
+        if channel_calls and not any(call["args"].get("coupling") == coupling for call in channel_calls):
+            add("scope_set_channel", {**channel_calls[-1]["args"], "coupling": coupling})
+    dmm_settings = _requested_dmm_settings(message)
+    if dmm_settings.get("function") and not _ok_calls(calls, "dmm_configure"):
+        add("dmm_configure", {"device_id": "dmm", **dmm_settings})
+    # Function-generator output ON that was explicitly requested.
+    if _user_requests_fgen_output_on(message) and not any(
+            call["args"].get("enabled") is True for call in _ok_calls(calls, "fgen_output")):
+        if not any(call.get("tool") == "fgen_output" and call.get("status") == "refused" for call in calls):
+            fgen_text = " ".join(clause for clause, _actionable in _device_clauses(text, "fgen"))
+            channel = re.search(r"\b(?:ch|channel)\s*([12])\b", fgen_text)
+            add("fgen_output", {"device_id": "fgen", "enabled": True, "channel": int(channel.group(1)) if channel else 1})
+    # Readings that were asked for but not taken.
+    for tool, args in _requested_reads(message, ["scope", "psu", "dmm"], include_actionable=True):
+        if tool == "scope_measure":
+            if any(call["args"].get("channel") == args["channel"] and call["args"].get("quantity") == args["quantity"]
+                   for call in _ok_calls(calls, "scope_measure")):
+                continue
+        elif _ok_calls(calls, tool):
+            continue
+        add(tool, args)
+    # Untouched instruments whose clauses only ask for readings.
+    for tool, args in _requested_reads(message, [device for device in unhandled if device == "fgen"]):
+        add(tool, args)
+    # A source turned on now makes any earlier scope/DMM readings stale: take
+    # the requested readings again after the output is enabled.
+    if any(tool in {"fgen_output", "psu_output", "scope_wgen"} and args.get("enabled") is True
+           for tool, args in missing):
+        queued = {(tool, json.dumps(args, sort_keys=True)) for tool, args in missing}
+        for tool, args in _requested_reads(message, ["scope", "dmm"], include_actionable=True):
+            if (tool, json.dumps(args, sort_keys=True)) not in queued:
+                missing.append((tool, args))
+    return missing
+
+
+def _change_summary(calls: list[dict[str, Any]]) -> str:
+    """One line listing every setting change that was applied this turn."""
+    parts: list[str] = []
+    for call in calls:
+        if call.get("status") != "ok":
+            continue
+        tool, args = call.get("tool", ""), call.get("args", {})
+        cite = f" [call_id: {call['call_id']}]" if call.get("call_id") is not None else ""
+        if tool == "psu_configure":
+            text = f"PSU set to {args.get('voltage_v')} V, {args.get('current_limit_a')} A limit"
+        elif tool == "psu_output":
+            text = f"PSU output {'ON' if args.get('enabled') else 'OFF'}"
+        elif tool == "fgen_configure":
+            text = (f"FGEN CH{args.get('channel', 1)} {args.get('function')} {args.get('freq_hz')} Hz, "
+                    f"{args.get('vpp')} Vpp, {args.get('offset_v')} V offset, load {args.get('load')}")
+        elif tool == "fgen_output":
+            text = f"FGEN CH{args.get('channel', 1)} output {'ON' if args.get('enabled') else 'OFF'}"
+        elif tool == "dmm_configure":
+            text = f"DMM set to {args.get('function')}, range {args.get('range_value', 'AUTO')}"
+        elif tool == "scope_set_channel":
+            details = [f"{args['scale_v']} V/div" if "scale_v" in args else "",
+                       f"{args['coupling']} coupling" if args.get("coupling") else ""]
+            text = f"Scope CH{args.get('channel')} " + ", ".join(item for item in details if item)
+        elif tool == "scope_set_timebase":
+            text = f"Scope timebase {args.get('scale_s')} s/div"
+        elif tool == "scope_set_trigger":
+            text = f"Scope trigger CH{args.get('channel')} at {args.get('level_v')} V, slope {args.get('slope', 'POS')}"
+        elif tool == "scope_wgen":
+            text = (f"Scope Gen Out {args.get('function')} {args.get('freq_hz')} Hz {args.get('vpp')} Vpp, "
+                    f"output {'ON' if args.get('enabled') else 'OFF'}")
+        elif tool in _MUTATING_TOOLS:
+            text = tool
+        else:
+            continue
+        parts.append(text.rstrip(", ") + cite)
+    return "Changes applied: " + "; ".join(parts) + "." if parts else ""
+
+
+_CONTINUATION_PROMISE = re.compile(
+    r"\b(?:proceed(?:ing)?\s+(?:with|to)|i will now|i'll now|next,?\s+i(?:'ll| will)|let me now|now i will)\b",
+    re.IGNORECASE,
+)
+
+
+_TOOL_MARKUP = re.compile(
+    r"<tool_call>.*?(?:</tool_call>|$)|<think>.*?(?:</think>|$)|<\|?(?:tool_call|im_start|im_end)\|?>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _strip_tool_markup(text: str | None) -> str:
+    """Remove raw tool-call/thinking markup that small models leak into prose."""
+    return _TOOL_MARKUP.sub("", text or "").strip()
+
+
+_MUTATING_TOOLS = {
+    "scope_wgen", "scope_acquire", "scope_default_setup", "scope_setup_slot",
+    "scope_clear_measurements", "scope_clear_display", "scope_autoscale",
+    "scope_force_trigger", "scope_math", "scope_fft", "scope_cursors",
+    "scope_set_acquisition_type", "scope_set_trigger_sweep",
+    "scope_set_timebase", "scope_set_channel", "scope_set_trigger", "scope_set_horizontal_position",
+    "psu_configure", "psu_output", "psu_protection", "psu_clear_error",
+    "fgen_configure", "fgen_output", "dmm_configure",
+}
+
+
+def _user_requests_scope_wgen_enabled(message: str) -> bool:
+    return bool(re.search(
+        r"\b(?:gen\s*out|wavegen|wave\s*gen)\b.{0,60}\b(?:output\s*)?(?:on|enable|enabled|start)\b"
+        r"|\b(?:turn|switch|set)\s+(?:the\s+)?(?:scope\s+)?(?:gen\s*out|wavegen|wave\s*gen)\s+(?:output\s+)?(?:on|enabled?)\b"
+        r"|\b(?:enable|turn\s+on|switch\s+on)\s+(?:the\s+)?(?:scope\s+)?(?:gen\s*out|wavegen|wave\s*gen)\b",
+        message, re.I,
+    ))
+
+
+_AUTH_TARGETS = {
+    "psu": r"\b(?:psu|power\s+supply)\b",
+    "fgen": r"\b(?:fgen|function\s+generator|waveform\s+generator|signal\s+generator)\b",
+    "dmm": r"\b(?:dmm|multimeter|digital\s+multimeter)\b",
+    "wgen": r"\b(?:scope|oscilloscope|gen\s*out|wavegen|wave\s*gen|waveform\s+generator\s+output|scope\s+generator)\b",
+    "scope": r"\b(?:scope|oscilloscope|timebase|trigger|wavegen|wave\s*gen)\b",
+}
+_SCOPE_CHANNEL_WORD = r"\b(?:ch\s*[1-4]|channel\s*[1-4])\b"
+_ACTION_WORDS = (r"\b(?:set(?:ting)?|configur\w*|chang\w*|adjust\w*|switch\w*|select\w*|program\w*|apply\w*|"
+                 r"return\w*|make|put|use|enabl\w*|disabl\w*|turn\w*|move|shift|increas\w*|decreas\w*|reduc\w*|"
+                 r"rais\w*|lower\w*|doubl\w*|halv\w*|zoom\w*|bring|reset|restor\w*|tun\w*|updat\w*|modif\w*|"
+                 r"alter\w*|go)\b")
+_QUESTION_WORDS = r"\b(?:what|which|how|why|whether|is it|are they|current(?:ly)?)\b"
+# A clause that states a target value for a setting is a request to change it
+# even without a verb ("timebase 1 ms", "DMM to DC voltage", "2 kHz sine").
+_SETTING_VALUE_PATTERNS = {
+    "scope_set_timebase": r"\d+(?:\.\d+)?(?:e-?\d+)?\s*(?:ns|us|µs|μs|ms|s|secs?|seconds?|milliseconds?|microseconds?|nanoseconds?)\b",
+    "scope_set_channel": r"\d+(?:\.\d+)?\s*[mu]?v\s*(?:/|per)\s*div|\b(?:ac|dc)[\s-]*coupl\w*|\bprobe\b.{0,12}\d|\boffset\b.{0,15}-?\d",
+    "scope_set_trigger": r"\btrigger\b.{0,60}(?:-?\d+(?:\.\d+)?\s*m?v\b|rising|falling|positive|negative|either|\bch\s*[1-4])|(?:rising|falling)[\s-]*edge",
+    "scope_set_horizontal_position": r"\b(?:position|delay)\b.{0,20}-?\d",
+    "scope_set_acquisition_type": r"\b(?:averag\w*|peak\s+detect\w*|high\s*res\w*|hres)\b",
+    "scope_set_trigger_sweep": r"\b(?:auto|normal|norm)\s+(?:trigger\s+)?(?:sweep|mode)\b|\bsweep\b.{0,15}\b(?:auto|normal|norm)\b",
+    "scope_math": r"\bmath\b", "scope_fft": r"\bfft\b", "scope_cursors": r"\bcursors?\b",
+    "psu_configure": r"\d+(?:\.\d+)?\s*(?:m?v|m?a|volts?|amps?|milliamps?)\b",
+    "psu_protection": r"\b(?:ovp|ocp|over[\s-]*voltage|over[\s-]*current|protection)\b",
+    "fgen_configure": (r"\d+(?:\.\d+)?\s*(?:[km]?hz|m?vpp|m?v)\b|\b(?:sine|square|ramp|pulse|noise|triangle)\b|"
+                       r"\bduty\b|\bphase\b|\boffset\b|\bload\b|high[\s-]*z|50\s*(?:ohm|Ω)"),
+    "dmm_configure": r"\b(?:dc\s*v\w*|dcv|voltage|volts?|resistance|ohms?|res|range|nplc|aperture|null|auto[\s-]*zero)\b",
+}
+_READ_WORDS = r"\b(?:measure\w*|read\w*|report\w*|show\w*|capture\w*|take|get|check\w*|query|tell|list|what|which)\b"
+# Each scope setting tool also needs a word naming that setting in the clause.
+_SCOPE_SETTING_WORDS = {
+    "scope_set_channel": r"(?:v\s*/\s*div|volts?\s*(?:per|/)\s*div\w*|\bvertical|\bscale\b|\boffset|\bcoupling|\bprobe|"
+                         r"\bbandwidth|\binvert|\b(?:ch\s*[1-4]|channel\s*[1-4])\b.{0,25}\b(?:on|off|enabled?|disabled?)\b|"
+                         r"\b(?:enable|disable|turn\s+(?:on|off)|show|hide)\b.{0,25}\b(?:ch\s*[1-4]|channel\s*[1-4])\b)",
+    "scope_set_timebase": r"\b(?:time\s*base|timebase|horizontal\s+scale|time\s*(?:per|/)\s*div\w*|[mun]?s\s*/\s*div)",
+    "scope_set_horizontal_position": r"\b(?:horizontal\s+position|position|delay)\b",
+    "scope_set_trigger": r"\btrigger\b",
+    "scope_set_trigger_sweep": r"\btrigger\b",
+    "scope_force_trigger": r"\btrigger\b",
+    "scope_set_acquisition_type": r"\b(?:acquisition|acquire|averag\w*|peak|high\s*res\w*|hres|normal\s+mode)\b",
+    "scope_math": r"\b(?:math|add|subtract|multiply|sum|difference|product)\b",
+    "scope_fft": r"\bfft\b",
+    "scope_cursors": r"\bcursors?\b",
+}
+
+
+def _device_clauses(text: str, family: str) -> list[tuple[str, bool]]:
+    """Clauses of the prompt that refer to one instrument family.
+
+    Returns (clause, actionable) pairs. A clause naming no instrument inherits
+    the previous clause's instruments, so "Set the PSU to 1 V. Turn the output
+    on." keeps the PSU in context. A clause with no verb of its own inherits
+    the previous clause's action ("Set CH1 to 1 V/div, timebase 1 ms/div");
+    a read verb ("measure", "read") makes the clause non-actionable.
+    "Channel N" only refers to the scope when no other instrument is named.
+    """
+    selected: list[tuple[str, bool]] = []
+    previous: set[str] = set()
+    previous_actionable = False
+    # Split on clause punctuation, but not on decimal points ("1.5 Vpp").
+    for clause in re.split(r"[,;!?\n]+|\.(?!\d)|\bthen\b", text):
+        if not clause.strip():
+            continue
+        found = {name for name in ("psu", "fgen", "dmm") if re.search(_AUTH_TARGETS[name], clause)}
+        if re.search(_AUTH_TARGETS["scope"], clause):
+            found.add("scope")
+        if re.search(_AUTH_TARGETS["wgen"], clause):
+            found.add("wgen")
+        if not found:
+            # "enable channel 1" right after a function-generator clause still
+            # means the generator; a bare channel with no context is the scope.
+            found = previous or ({"scope"} if re.search(_SCOPE_CHANNEL_WORD, clause) else set())
+        previous = found
+        if re.search(_ACTION_WORDS, clause):
+            actionable = True
+        elif re.search(_READ_WORDS, clause):
+            actionable = False
+        else:
+            actionable = previous_actionable
+        previous_actionable = actionable
+        if family in found:
+            selected.append((clause, actionable))
+    return selected
+
+
+def _user_authorized_control(tool: str, arguments: dict[str, Any], message: str) -> bool:
+    """Require explicit, target-specific user intent before any instrument write."""
+    text = message.lower()
+    if re.search(r"\b(?:do not|don't|never|without)\s+(?:change|modify|touch)\s+(?:any\s+)?(?:settings?|instruments?|devices?|outputs?|anything)\b", text):
+        return False
+
+    family = (tool.split("_", 1)[0] if tool.startswith(("psu_", "fgen_", "dmm_"))
+              else "wgen" if tool == "scope_wgen" else "scope")
+    target = _AUTH_TARGETS[family]
+    device_clauses = _device_clauses(text, family)
+    if not device_clauses:
+        return False
+    clauses = [clause for clause, _actionable in device_clauses]
+    if any(re.search(target, clause) for clause in re.findall(
+        r"\b(?:do not|don't|never|without)\b[^,.;!?]*", text,
+    )):
+        return False
+
+    if tool in {"psu_output", "fgen_output"}:
+        desired = r"\b(?:on|enable|enabled|start)\b" if arguments.get("enabled") else r"\b(?:off|disable|disabled|stop)\b"
+        return any(re.search(desired, clause) and re.search(r"\b(?:output|out|turn|switch|enable|disable|start|stop|keep)\b", clause)
+                   for clause in clauses)
+    if tool == "scope_wgen":
+        if arguments.get("enabled"):
+            return _user_requests_scope_wgen_enabled(text)
+        return bool(
+            re.search(r"\b(?:set|configure|change|adjust|program|apply)\b.{0,60}\b(?:gen\s*out|wavegen|wave\s*gen|scope\s+generator)\b", text)
+            or re.search(r"\b(?:turn|switch|set)\s+(?:the\s+)?(?:scope\s+)?(?:gen\s*out|wavegen|wave\s*gen)\s+(?:output\s+)?(?:off|disabled?)\b", text)
+        )
+    if tool == "scope_acquire":
+        return bool(re.search(r"\b(?:run|stop|single|acquire|acquisition)\b", text))
+    if tool == "scope_autoscale":
+        return bool(re.search(r"\b(?:auto\s*scale|autoscale)\b", text))
+    if tool == "scope_default_setup":
+        return bool(re.search(r"\b(?:default|factory)\s+(?:scope\s+)?setup\b", text))
+    if tool == "scope_setup_slot":
+        return bool(re.search(r"\b(?:save|store|recall|load)\b.{0,50}\bsetup(?:\s+slot)?\b", text))
+    if tool == "scope_clear_measurements":
+        return bool(re.search(r"\bclear\b.{0,30}\bmeasurements?\b", text))
+    if tool == "scope_clear_display":
+        return bool(re.search(r"\bclear\b.{0,30}\bdisplay\b", text))
+    if tool == "psu_clear_error":
+        return bool(re.search(r"\bclear\b.{0,30}\b(?:error|trip)\b", text))
+
+    # Configuration and scope-setting tools need the named instrument plus an
+    # action verb, or a stated target value for that setting, in the same
+    # clause. Scope settings also need their own setting word or value
+    # ("timebase"/"2 ms", "trigger", "CH1 ... V/div", ...). Questions never
+    # authorize a change.
+    setting = _SCOPE_SETTING_WORDS.get(tool)
+    value = _SETTING_VALUE_PATTERNS.get(tool)
+    for clause, actionable in device_clauses:
+        has_value = bool(value and re.search(value, clause))
+        if setting is not None and not (re.search(setting, clause) or has_value):
+            continue
+        if actionable:
+            return True
+        if has_value and not re.search(_QUESTION_WORDS, clause):
+            return True
+    return False
+
+
 def _requested_scope_timebase_s(message: str) -> float | None:
     """Convert an explicit timebase in a user prompt into seconds per division."""
     pattern = re.compile(
         r"\b(?:time\s*base|timebase|horizontal\s+scale|time\s+per\s+division)\b"
-        r".{0,50}?(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>ns|us|µs|μs|ms|s)\b",
+        r".{0,50}?(?P<value>\d+(?:\.\d+)?(?:e[-+]?\d+)?)\s*"
+        r"(?P<unit>nanoseconds?|microseconds?|milliseconds?|seconds?|secs?|ns|us|µs|μs|ms|s)\b",
         re.IGNORECASE,
     )
     matches = list(pattern.finditer(message))
     if not matches:
         return None
     match = matches[-1]
-    multiplier = {
-        "ns": 1e-9, "us": 1e-6, "µs": 1e-6, "μs": 1e-6,
-        "ms": 1e-3, "s": 1.0,
-    }[match.group("unit").lower()]
+    unit = match.group("unit").lower()
+    if unit.startswith("nano") or unit == "ns":
+        multiplier = 1e-9
+    elif unit.startswith("micro") or unit in {"us", "µs", "μs"}:
+        multiplier = 1e-6
+    elif unit.startswith("milli") or unit == "ms":
+        multiplier = 1e-3
+    else:
+        multiplier = 1.0
     return float(match.group("value")) * multiplier
 
 
@@ -100,7 +738,7 @@ def _requested_scope_channel_scales_v(message: str) -> dict[int, float]:
     """Read explicit CHn V/div requests so scope controls cannot be cross-wired."""
     pattern = re.compile(
         r"\bCH\s*(?P<channel>[1-4])\b.{0,45}?"
-        r"(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>mV|uV|µV|μV|V)\s*/\s*div(?:ision)?\b",
+        r"(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>mV|uV|µV|μV|V)\s*(?:/|per)\s*div(?:ision)?\b",
         re.IGNORECASE,
     )
     multipliers = {"v": 1.0, "mv": 1e-3, "uv": 1e-6, "µv": 1e-6, "μv": 1e-6}
@@ -208,7 +846,10 @@ class PsuProtectionRequest(BaseModel):
 
 class DmmConfigureRequest(BaseModel):
     function: Literal["DCV", "RES"]
-    range_value: str | float = "AUTO"
+    range_value: str | float = Field(
+        default="AUTO",
+        description="Numeric range in volts for DCV or ohms for RES; unit strings such as '10V', '100mV', or '1kohm' are accepted. Use AUTO for autorange.",
+    )
     nplc: float = 1.0
     auto_zero: bool = True
     null_enabled: bool = False
@@ -221,7 +862,10 @@ class FgenConfigureRequest(BaseModel):
     freq_hz: float = 1000.0
     vpp: float = 1.0
     offset_v: float = 0.0
-    load: Literal["INF", "50"] = "INF"
+    load: str = Field(
+        default="INF",
+        description="Output termination: use INF or high impedance/high-Z (aliases normalize to INF), or 50 for 50 ohms.",
+    )
     channel: int = Field(default=1, ge=1, le=2)
     phase_deg: float = 0.0
     duty_cycle: float = 50.0
@@ -246,9 +890,11 @@ class Runtime:
         self.session_context: dict[str, Any] = {}
         self.history: list[dict[str, Any]] = []
         self.executed_call_ids: set[int] = set()
+        self.last_user_prompt = ""
         self.stack: AsyncExitStack | None = None
         self.chat_lock = asyncio.Lock()
         self.inventory = load_inventory()
+        self.safety_limits = SafetyValidator().get_limits()
         primary_id = self.inventory["primary_device_id"]
         primary = next(item for item in self.inventory["devices"] if item["device_id"] == primary_id)
         self.broker = InstrumentBroker(
@@ -256,6 +902,7 @@ class Runtime:
             devices=self.inventory["devices"],
             primary_device_id=primary_id,
             backend=BACKEND,
+            safety_limits=self.safety_limits,
         )
         self.websocket_clients: set[WebSocket] = set()
 
@@ -272,6 +919,13 @@ class Runtime:
         shape_error = validate_tool_argument_shape(name, arguments)
         if shape_error:
             return {"status": "error", "reason": shape_error}
+        requested_device_id = str(arguments.get("device_id", self.broker.primary_device_id))
+        if requested_device_id not in self.broker.devices:
+            reason = (f"Unknown instrument device_id {requested_device_id!r}; "
+                      f"configured devices: {sorted(self.broker.devices)}")
+            if source != "api":
+                return {"status": "refused", "device_id": requested_device_id, "reason": reason}
+            raise HTTPException(status_code=404, detail=reason)
         if self.session is None:
             device = self.broker.for_device(str(arguments.get("device_id", self.broker.primary_device_id)))
             raise HTTPException(status_code=503, detail=device.error or self.start_error or "Bench service is not connected")
@@ -292,9 +946,12 @@ class Runtime:
                     return result
                 raise HTTPException(status_code=400, detail=result.get("reason", "Request refused by safety limits"))
             if result.get("status") != "ok":
-                if result.get("status") == "error":
+                reason_text = str(result.get("reason", "Instrument command failed"))
+                # A command the instrument rejected (SCPI error queue) does not
+                # mean the link is down; only I/O failures mark it offline.
+                if result.get("status") == "error" and "SCPI error" not in reason_text:
                     device.connected = False
-                    device.error = str(result.get("reason", "Instrument command failed"))
+                    device.error = reason_text
                     asyncio.create_task(self.broadcast_state(device.device_id))
                 if source != "api":
                     return result
@@ -411,7 +1068,12 @@ class Runtime:
             if names != EXPECTED_TOOLS:
                 raise RuntimeError(f"Unexpected MCP tools from server: {sorted(names)}")
             self.tools = [mcp_tool_to_openai(tool) for tool in discovered]
-            self.client = AsyncOpenAI(base_url=BASE_URL, api_key=API_KEY, max_retries=0)
+            self.client = AsyncOpenAI(
+                base_url=BASE_URL,
+                api_key=API_KEY,
+                max_retries=0,
+                timeout=LLM_REQUEST_TIMEOUT_SECONDS,
+            )
             status_payload = _tool_result_payload(await asyncio.wait_for(
                 self.session.call_tool("bench_status", {}), timeout=25,
             ))
@@ -480,9 +1142,17 @@ class Runtime:
         if self.session is None or self.client is None:
             raise HTTPException(status_code=503, detail="Bench service is not connected")
         async with self.chat_lock:
+            chat_deadline = asyncio.get_running_loop().time() + LLM_CHAT_TIMEOUT_SECONDS
             if not self.history:
                 self.history = [{"role": "system", "content": SYSTEM_PROMPT}, self.session_context]
             self.history.append({"role": "user", "content": user_message})
+            # A follow-up such as "now change it to 2 ms" names no instrument;
+            # authorize it against the previous request's instruments.
+            names_instrument = any(re.search(pattern, user_message.lower()) for pattern in _AUTH_TARGETS.values()) \
+                or bool(re.search(_SCOPE_CHANNEL_WORD, user_message.lower()))
+            auth_message = (f"{self.last_user_prompt.rstrip(' .')}. {user_message}"
+                            if not names_instrument and self.last_user_prompt else user_message)
+            self.last_user_prompt = user_message if names_instrument else auth_message
             turn_messages: list[dict[str, Any]] = []
             valid_ids: set[int] = set()
             scope_acquire_attempted = False
@@ -494,12 +1164,37 @@ class Runtime:
             dmm_res_configured = False
             requested_timebase_s = _requested_scope_timebase_s(user_message)
             requested_channel_scales_v = _requested_scope_channel_scales_v(user_message)
+            requested_couplings = _requested_channel_couplings(user_message)
+            requested_trigger = _requested_scope_trigger(user_message)
+            requested_dmm = _requested_dmm_settings(user_message)
+            request_tools = _tools_for_chat_prompt(self.tools, user_message)
             user_requests_horizontal_position = bool(re.search(r"\bhorizontal\s+position\b", user_message, re.IGNORECASE))
             successful_timebase_calls: dict[str, dict[str, Any]] = {}
             successful_control_signatures: dict[str, dict[str, Any]] = {}
             control_signatures_seen: set[str] = set()
             force_final_after_duplicate = False
             force_final = False
+            unauthorized_control_attempt = False
+            unauthorized_rounds = 0
+            blocked_controls: list[tuple[str, int | None]] = []
+            requested_values = _requested_values(user_message)
+            user_mentions_protection = bool(_PROTECTION_WORDS.search(user_message))
+            safety_refused: dict[str, dict[str, Any]] = {}
+            dispatched_signatures: set[str] = set()
+            configured_this_turn: dict[str, dict[str, Any]] = {}
+            # Readings already taken since the last successful setting change,
+            # keyed without incidental arguments such as waveform point counts.
+            readings_taken: dict[str, Any] = {}
+            continuation_nudges = 0
+            reads_synthesized = False
+            interlock_final = False
+            cap_final = False
+            tool_properties = {
+                tool.get("function", {}).get("name"): set(
+                    (tool.get("function", {}).get("parameters") or {}).get("properties", {})
+                )
+                for tool in self.tools
+            }
             user_requests_scope_default_setup = bool(re.search(
                 r"\b(?:default|factory)\s+(?:scope\s+)?setup\b|\bscope_default_setup\b",
                 user_message, re.IGNORECASE,
@@ -509,21 +1204,59 @@ class Runtime:
                 user_message, re.IGNORECASE,
             ))
             refused_unrequested_setup_tools: set[str] = set()
+            # Do not offer tools this prompt can never authorize; small models
+            # otherwise pick them (e.g. scope_default_setup for "measure CH1").
+            hidden_tools = set()
+            if not user_requests_scope_default_setup:
+                hidden_tools.add("scope_default_setup")
+            if not user_requests_setup_slot:
+                hidden_tools.add("scope_setup_slot")
+            if not re.search(r"\bauto\s*-?\s*scale\b", user_message, re.IGNORECASE):
+                hidden_tools.add("scope_autoscale")
+            if not re.search(r"\b(?:wave\s*form|trace|capture|plot|samples|points)\b(?!\s+generator)",
+                             user_message, re.IGNORECASE):
+                hidden_tools.add("scope_waveform")
+            for optional_tool in ("scope_set_horizontal_position", "scope_set_acquisition_type",
+                                  "scope_math", "scope_fft", "scope_cursors"):
+                if not re.search(_SCOPE_SETTING_WORDS[optional_tool], user_message, re.IGNORECASE):
+                    hidden_tools.add(optional_tool)
+            request_tools = [tool for tool in request_tools
+                             if tool.get("function", {}).get("name") not in hidden_tools]
             latest_screenshot: str | None = None
             stop_reason: str | None = None
             final_reply = ""
 
             while True:
                 try:
-                    completion = await create_chat_completion_with_retry(
-                        self.client,
-                        model=MODEL,
-                        messages=self.history,
-                        tools=None if force_final else self.tools,
-                        tool_choice=None if force_final else "auto",
-                        parallel_tool_calls=False if force_final else True,
-                        **llm_request_options(BASE_URL),
+                    remaining = chat_deadline - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        raise asyncio.TimeoutError
+                    completion = await asyncio.wait_for(
+                        create_chat_completion_with_retry(
+                            self.client,
+                            model=MODEL,
+                            messages=self.history,
+                            tools=None if force_final else request_tools,
+                            tool_choice=None if force_final else "auto",
+                            parallel_tool_calls=False if force_final else True,
+                            max_tokens=512,
+                            **llm_request_options(BASE_URL),
+                        ),
+                        timeout=min(LLM_REQUEST_TIMEOUT_SECONDS, remaining),
                     )
+                except asyncio.TimeoutError:
+                    logging.warning(
+                        "LLM chat turn timed out after %.1f seconds (%d tool calls completed)",
+                        LLM_CHAT_TIMEOUT_SECONDS - max(0.0, chat_deadline - asyncio.get_running_loop().time()),
+                        len(turn_messages),
+                    )
+                    final_reply = (
+                        "The model did not finish generating a response before the chat time limit. "
+                        "Any instrument calls listed below completed and their results are preserved; "
+                        "please retry for the characterization summary."
+                    )
+                    self.history.append({"role": "assistant", "content": final_reply})
+                    break
                 except RateLimitError:
                     self.history.append({
                         "role": "assistant",
@@ -531,9 +1264,61 @@ class Runtime:
                     })
                     raise
                 message = completion.choices[0].message
+                unhandled = _unhandled_devices(user_message, turn_messages) if turn_messages else []
+                promised_more = bool(_CONTINUATION_PROMISE.search(_strip_tool_markup(message.content)))
+                synthetic_reads = (_missing_requested_calls(user_message, turn_messages, unhandled)
+                                   if not message.tool_calls and not reads_synthesized and not interlock_final
+                                   and not cap_final else [])
+                if synthetic_reads:
+                    # The model stopped before finishing explicit, exactly-parsed
+                    # parts of the request (a reading, a CHn V/div, a timebase,
+                    # "turn the fgen output ON"). Dispatch them through the
+                    # normal path: authorization, safety limits and interlocks
+                    # still apply to every call.
+                    reads_synthesized = True
+                    force_final = False
+                    if _strip_tool_markup(message.content):
+                        self.history.append({"role": "assistant", "content": _strip_tool_markup(message.content)})
+
+                    class _SyntheticReads:
+                        content = None
+                        tool_calls = [SimpleNamespace(
+                            id=f"requested-read-{len(turn_messages)}-{index}",
+                            function=SimpleNamespace(name=read_name, arguments=json.dumps(read_args)),
+                        ) for index, (read_name, read_args) in enumerate(synthetic_reads)]
+
+                        def model_dump(self, **_kwargs: Any) -> dict[str, Any]:
+                            return {"role": "assistant", "content": None, "tool_calls": [{
+                                "id": call.id, "type": "function",
+                                "function": {"name": call.function.name, "arguments": call.function.arguments},
+                            } for call in self.tool_calls]}
+
+                    message = _SyntheticReads()
+                if (not message.tool_calls and continuation_nudges < 2
+                        and not interlock_final and not cap_final and (promised_more or unhandled)):
+                    # Small models often stop part-way through multi-step or
+                    # multi-instrument requests. Give up to two more tool rounds.
+                    continuation_nudges += 1
+                    force_final = False
+                    if unhandled:
+                        names = ", ".join(_DEVICE_NAMES[device] for device in unhandled)
+                        nudge = (f"The user's request also covers the {names}, but no tool for it has been called "
+                                 "yet. Call the tools for that part now (for example scope_measure for scope "
+                                 "readings, dmm_read for DMM readings). If that part needs no action, give the "
+                                 "final report.")
+                    else:
+                        nudge = ("You announced further steps but made no tool call. Call the tools for every "
+                                 "remaining step the user requested now (for example scope_measure for scope "
+                                 "readings, dmm_read for DMM readings). Do not retry refused or already-completed "
+                                 "calls. If no requested step remains, give the final report.")
+                    if _strip_tool_markup(message.content):
+                        self.history.append({"role": "assistant", "content": _strip_tool_markup(message.content)})
+                    self.history.append({"role": "user", "content": nudge})
+                    continue
                 if not message.tool_calls or force_final:
                     final_reply = normalize_report_citations(
-                        message.content or "The requested operations are complete; repeated tool requests were suppressed."
+                        _strip_tool_markup(message.content)
+                        or "The requested operations are complete; no further instrument actions were taken."
                     )
                     self.history.append({"role": "assistant", "content": final_reply})
                     break
@@ -550,8 +1335,12 @@ class Runtime:
                     except (TypeError, ValueError, AttributeError):
                         return "", {}
 
+                # Only an authorized resistance request may trigger the automatic
+                # source-off transition; a model-invented RES call must not
+                # switch outputs when the user asked for no changes.
                 dmm_res_requested = any(
                     name == "dmm_configure" and str(args.get("function", "")).upper() == "RES"
+                    and _user_authorized_control(name, args, auth_message)
                     for name, args in (parsed_call(call) for call in calls)
                 )
                 requested_source_enables = []
@@ -587,6 +1376,14 @@ class Runtime:
                     other_calls = []
                     for call in calls:
                         name, args = parsed_call(call)
+                        disabling_for_resistance = (
+                            (name in {"psu_output", "fgen_output"} and args.get("enabled") is False)
+                            or (name == "scope_wgen" and args.get("enabled") is False)
+                        )
+                        if needs_resistance_transition and disabling_for_resistance:
+                            # The broker-generated safe-off calls below already
+                            # handle this transition; drop model repeats.
+                            continue
                         enabling = (
                             (name in {"psu_output", "fgen_output"} and args.get("enabled") is True)
                             or (name == "scope_wgen" and args.get("enabled") is True)
@@ -613,29 +1410,26 @@ class Runtime:
                 # models. Count only unique control requests toward the cap;
                 # repeated calls still receive a tool result below, but are
                 # never dispatched to hardware more than once.
-                readonly_tools = {"scope_measure", "scope_waveform", "scope_screenshot", "bench_status"}
                 kept_calls = []
                 new_signatures: set[str] = set()
                 request_cost = 0
                 for call in calls:
                     request_name, request_args = parsed_call(call)
-                    if request_name in readonly_tools:
-                        cost = 1
-                        request_signature = None
-                    else:
-                        request_signature = (
-                            f"{request_name}:{json.dumps(request_args, sort_keys=True, separators=(',', ':'))}"
-                        )
-                        cost = int(
-                            request_signature not in control_signatures_seen
-                            and request_signature not in new_signatures
-                        )
+                    # Identical repeats (reads included) are answered without
+                    # touching hardware, so only unique requests use the cap.
+                    request_signature = (
+                        f"{request_name}:{json.dumps(request_args, sort_keys=True, separators=(',', ':'))}"
+                    )
+                    cost = int(
+                        request_signature not in control_signatures_seen
+                        and request_signature not in new_signatures
+                    )
                     if tool_request_count + request_cost + cost > MAX_TOOL_CALLS:
                         stop_reason = "Tool-call safety cap reached."
                         break
                     kept_calls.append(call)
                     request_cost += cost
-                    if cost and request_signature is not None:
+                    if cost:
                         new_signatures.add(request_signature)
                 calls = kept_calls
                 control_signatures_seen.update(new_signatures)
@@ -653,7 +1447,7 @@ class Runtime:
                 parallel = _safe_read_batch(calls)
 
                 async def dispatch(tool_call: Any) -> tuple[Any, Any, str, dict[str, Any]]:
-                    nonlocal dmm_res_configured, force_final_after_duplicate
+                    nonlocal dmm_res_configured, force_final_after_duplicate, unauthorized_control_attempt, interlock_final
                     name = tool_call.function.name
                     args: dict[str, Any] = {}
                     try:
@@ -679,6 +1473,45 @@ class Runtime:
                             requested_scale = requested_channel_scales_v.get(int(args.get("channel", 0)))
                             if requested_scale is not None:
                                 args["scale_v"] = requested_scale
+                            requested_coupling = requested_couplings.get(int(args.get("channel", 0)))
+                            if requested_coupling is not None:
+                                args["coupling"] = requested_coupling
+                        if name == "scope_set_trigger" and requested_trigger:
+                            args.update(requested_trigger)
+                        if name == "dmm_configure":
+                            function_alias = re.sub(r"[^A-Z]", "", str(args.get("function", "")).upper())
+                            if function_alias in {"DC", "DCV", "VDC", "VOLT", "VOLTDC", "VOLTAGE", "DCVOLTAGE", "DCVOLTS", "V"}:
+                                args["function"] = "DCV"
+                            elif function_alias in {"RES", "OHM", "OHMS", "RESISTANCE", "R", "RESISTANCE2W", "OHMS2W"}:
+                                args["function"] = "RES"
+                            if requested_dmm:
+                                # The user's explicit DMM function and range win.
+                                args.update(requested_dmm)
+                        allowed_fields = tool_properties.get(name)
+                        if allowed_fields:
+                            # Small models echo earlier results (measured_voltage_v,
+                            # power_w, ...) back as arguments. Drop anything the tool
+                            # schema does not define so duplicates are recognised.
+                            args = {key: value for key, value in args.items() if key in allowed_fields}
+                        self._fill_from_current_state(name, args)
+                        _correct_unit_slips(name, args, requested_values)
+                        _enforce_typed_values(name, args, user_message)
+                        if name in {"psu_output", "fgen_output"} and not isinstance(args.get("enabled"), bool):
+                            inferred = _infer_output_state(user_message)
+                            if inferred is not None:
+                                args["enabled"] = inferred
+                        if name in {"psu_configure", "psu_protection"} and not user_mentions_protection:
+                            # Never let a model disable OVP/OCP unless the user asked
+                            # about protection settings in this prompt.
+                            for flag in ("ovp_enabled", "ocp_enabled"):
+                                if args.get(flag) is False:
+                                    args[flag] = True
+                        if (name == "scope_wgen" and args.get("enabled") is True
+                                and not _user_requests_scope_wgen_enabled(user_message)):
+                            # A "Set Gen Out" request configures the built-in
+                            # generator, but leaves its output disabled unless
+                            # the user explicitly asks to turn it on.
+                            args["enabled"] = False
                         shape_error = validate_tool_argument_shape(name, args)
                         if shape_error:
                             return tool_call, {"status": "error", "reason": shape_error}, name, args
@@ -695,6 +1528,45 @@ class Runtime:
                                 "duplicate": True,
                             }, name, args
                         signature = f"{name}:{json.dumps(args, sort_keys=True, separators=(',', ':'))}"
+                        is_transition_call = str(tool_call.id).startswith(("safe-off-", "safe-resistance-"))
+                        if not is_transition_call and signature in dispatched_signatures \
+                                and signature not in successful_control_signatures and signature not in refused_signatures:
+                            # Identical call issued more than once in one batch.
+                            return tool_call, {
+                                "status": "ok", "duplicate": True,
+                                "reason": "Identical request in the same batch was executed once; use that result.",
+                            }, name, args
+                        dispatched_signatures.add(signature)
+                        refusal_key = f"{name}:{args.get('device_id', '')}:{args.get('channel', '')}"
+                        previous = safety_refused.get(refusal_key)
+                        after_refusal = previous is not None
+                        if previous is None and name in _OVERWRITE_GUARDED_TOOLS and not is_transition_call:
+                            previous = configured_this_turn.get(refusal_key)
+                        if previous is not None and signature not in refused_signatures:
+                            changed = [field for field, value in args.items()
+                                       if isinstance(value, (int, float)) and not isinstance(value, bool)
+                                       and previous["args"].get(field) != value]
+                            requested_si = {round(si, 12) for values in requested_values.values() for _raw, si in values}
+                            if any(round(float(args[field]), 12) not in requested_si for field in changed):
+                                previous_id = previous.get("call_id")
+                                citation = f" (refusal call_id {previous_id})" if previous_id is not None else ""
+                                reason = ("A different value was not substituted after the safety refusal"
+                                          f"{citation}; ask the user for an in-range value." if after_refusal else
+                                          "Not applied: it would overwrite settings made earlier in this turn"
+                                          f"{citation.replace('refusal ', '')} with values the user did not request.")
+                                return tool_call, {
+                                    "status": "refused", "duplicate": True, "blocked_by_call_id": previous_id,
+                                    "reason": reason,
+                                }, name, args
+                        read_key = _reading_key(name, args)
+                        if read_key is not None and read_key in readings_taken and not is_transition_call:
+                            force_final_after_duplicate = True
+                            previous_id = readings_taken[read_key]
+                            return tool_call, {
+                                "status": "ok", "duplicate": True, "blocked_by_call_id": previous_id,
+                                "reason": f"This reading was already taken this turn (call_id {previous_id}); "
+                                          "use that result and give the final report.",
+                            }, name, args
                         if signature in successful_control_signatures:
                             force_final_after_duplicate = True
                             return tool_call, {
@@ -714,6 +1586,34 @@ class Runtime:
                                 }, name, args
                             refused_unrequested_setup_tools.add(name)
                             return tool_call, {"status": "refused", "reason": reason}, name, args
+                        is_safety_transition = str(tool_call.id).startswith("safe-off-") or str(tool_call.id).startswith("safe-resistance-")
+                        if name in _MUTATING_TOOLS and not is_safety_transition and not _user_authorized_control(name, args, auth_message):
+                            unauthorized_control_attempt = True
+                            if signature in refused_signatures:
+                                previous_id = refused_signatures[signature].get("call_id")
+                                return tool_call, {
+                                    "status": "refused", "duplicate": True, "blocked_by_call_id": previous_id,
+                                    "reason": "Repeated control request suppressed; it was already blocked as not requested.",
+                                }, name, args
+                            device_id = str(args.get("device_id", self.broker.primary_device_id))
+                            refusal = "Control was blocked because this prompt did not explicitly request this instrument change."
+                            call_id = None
+                            run_id = self.status.get("run_id") if isinstance(self.status, dict) else None
+                            if run_id is not None:
+                                try:
+                                    with DataStore(DB_PATH) as audit_store:
+                                        call_id = audit_store.log_call(
+                                            int(run_id), name, args, "refused", {"status": "refused"},
+                                            refusal, 0.0, source="llm", device_id=device_id,
+                                        )
+                                except Exception:
+                                    logging.exception("Could not audit blocked unrequested control tool %s", name)
+                            blocked = {"status": "refused", "device_id": device_id, "reason": refusal}
+                            if call_id is not None:
+                                blocked["call_id"] = call_id
+                            refused_signatures[signature] = blocked
+                            blocked_controls.append((name, call_id))
+                            return tool_call, blocked, name, args
                         if name == "scope_set_timebase" and signature in successful_timebase_calls:
                             force_final_after_duplicate = True
                             previous_id = successful_timebase_calls[signature].get("call_id")
@@ -754,6 +1654,16 @@ class Runtime:
                         payload = await self.scope_tool(name, args, "llm")
                         if isinstance(payload, dict) and payload.get("status") == "ok":
                             successful_control_signatures[signature] = payload
+                            if read_key is not None:
+                                readings_taken[read_key] = payload.get("call_id")
+                            elif name in _MUTATING_TOOLS:
+                                # A setting changed: earlier readings are stale.
+                                readings_taken.clear()
+                                for stale in [key for key in successful_control_signatures
+                                              if key.split(":", 1)[0] in _READING_TOOLS]:
+                                    del successful_control_signatures[stale]
+                            if name in _OVERWRITE_GUARDED_TOOLS:
+                                configured_this_turn[refusal_key] = {"args": dict(args), "call_id": payload.get("call_id")}
                         if (name == "dmm_configure" and str(args.get("function", "")).upper() == "RES"
                                 and isinstance(payload, dict) and payload.get("status") == "ok"):
                             dmm_res_configured = True
@@ -762,6 +1672,7 @@ class Runtime:
                             successful_timebase_calls[signature] = payload
                         if isinstance(payload, dict) and payload.get("status") == "refused":
                             refused_signatures[signature] = payload
+                            safety_refused[refusal_key] = {"args": dict(args), "call_id": payload.get("call_id")}
                             reason = str(payload.get("reason", ""))
                             if source_enable and "DMM is configured for resistance" in reason:
                                 resistance_blocked_sources[device_id] = payload.get("call_id")
@@ -769,10 +1680,12 @@ class Runtime:
                                 # Force a no-tools summary so the model cannot burn the
                                 # remaining budget retrying the same unsafe enable.
                                 force_final_after_duplicate = True
+                                interlock_final = True
                     except Exception as exc:
                         payload = {"status": "error", "reason": str(exc)}
                     return tool_call, payload, name, args
 
+                dispatched_signatures.clear()  # duplicate detection is per batch
                 if parallel:
                     dispatched = await asyncio.gather(*(dispatch(call) for call in calls))
                 else:
@@ -810,10 +1723,20 @@ class Runtime:
                         detail = payload.get("reason", "unspecified tool error") if isinstance(payload, dict) else repr(payload)
                         stop_reason = f"Stopped after {name} failed: {detail}. No automatic recovery was attempted."
                         break
+                if unauthorized_control_attempt and not stop_reason:
+                    # Feed the refusal back so the model can finish the work the
+                    # user did ask for. A second round of unrequested control
+                    # attempts ends tool use for this turn.
+                    unauthorized_control_attempt = False
+                    unauthorized_rounds += 1
+                    if unauthorized_rounds >= 2:
+                        force_final = True
+                        continue
                 if stop_reason:
                     if stop_reason == "Tool-call safety cap reached." and force_final_after_duplicate:
                         stop_reason = None
                         force_final = True
+                        cap_final = True
                         continue
                     last_id = sorted(valid_ids)[-1] if valid_ids else None
                     citation = f" [call_id: {last_id}]" if last_id is not None else ""
@@ -824,6 +1747,18 @@ class Runtime:
                     force_final = True
 
             final_reply = normalize_report_citations(final_reply).rstrip()
+            # The bridge writes the authoritative change list below; drop any
+            # imitation the model produced from earlier replies.
+            final_reply = re.sub(r"(?im)^[ \t]*\**changes applied:.*$\n?", "", final_reply).strip()
+            if blocked_controls:
+                blocked_text = "Not executed (your prompt did not ask for these changes): " + ", ".join(
+                    f"{tool}" + (f" [call_id: {call_id}]" if call_id is not None else "")
+                    for tool, call_id in blocked_controls
+                ) + "."
+                final_reply = f"{final_reply}\n\n{blocked_text}" if final_reply else blocked_text
+            for grounded_line in _grounded_summary(user_message, turn_messages):
+                if grounded_line not in final_reply:
+                    final_reply = f"{final_reply}\n\n{grounded_line}" if final_reply else grounded_line
             cited_ids_for_turn = {
                 int(value) for value in re.findall(r"\[call_id:\s*(\d+)\]", final_reply)
             }
@@ -837,9 +1772,15 @@ class Runtime:
                 self.history[-1]["content"] = final_reply
             citation_scope = set(valid_ids)
             cited_ids = {int(value) for value in re.findall(r"\[call_id:\s*(\d+)\]", final_reply)}
-            if self.status_call_id is not None and self.status_call_id in cited_ids:
-                citation_scope.add(self.status_call_id)
-            passed, details = verify_report_citations(final_reply, citation_scope)
+            # The model sees the full chat history and may cite a real call
+            # from an earlier turn. Keep requiring every call from this turn,
+            # while accepting historical IDs only if this live session actually
+            # executed them.
+            citation_scope.update(cited_ids & self.executed_call_ids)
+            if not valid_ids and not cited_ids:
+                passed, details = True, "No instrument tool calls were made; citations were not required."
+            else:
+                passed, details = verify_report_citations(final_reply, citation_scope)
             self._trim_history()
             return {
                 "reply": final_reply,
@@ -847,6 +1788,47 @@ class Runtime:
                 "citation_check": {"passed": passed, "details": details},
                 "latest_screenshot": latest_screenshot,
             }
+
+    def _fill_from_current_state(self, name: str, args: dict[str, Any]) -> None:
+        """Make partial configure calls change only the fields the model sent.
+
+        The MCP schemas default voltage/current/amplitude to 0 or 1, so a call
+        such as psu_configure(device_id="psu") would silently reset the PSU to
+        0 V / 0 A. Missing fields are filled from the instrument's last known
+        state instead.
+        """
+        fields: tuple[str, ...]
+        current: dict[str, Any] | None = None
+        if name == "psu_configure":
+            fields = ("voltage_v", "current_limit_a", "ovp_enabled", "ovp_level_v", "ocp_enabled")
+            device = self.broker.devices.get(str(args.get("device_id", "psu")))
+            current = device.state if device is not None else None
+        elif name == "fgen_configure":
+            fields = ("function", "freq_hz", "vpp", "offset_v", "load", "phase_deg", "duty_cycle")
+            device = self.broker.devices.get(str(args.get("device_id", "fgen")))
+            channels = device.state.get("channels", {}) if device is not None else {}
+            channel = args.get("channel", 1)
+            current = channels.get(channel) or channels.get(str(channel)) if isinstance(channels, dict) else None
+        elif name == "scope_wgen":
+            fields = ("function", "freq_hz", "vpp", "offset_v")
+            current = self.broker.state.get("wgen") if isinstance(self.broker.state, dict) else None
+        else:
+            return
+        if not isinstance(current, dict):
+            return
+        for field in fields:
+            if field not in args and current.get(field) is not None:
+                value = current[field]
+                if field == "load":
+                    try:
+                        value = normalize_fgen_load(value)
+                    except ValueError:
+                        continue
+                if field == "function" and name == "fgen_configure":
+                    value = str(value).upper()[:4].rstrip()
+                    value = {"SIN": "SIN", "SINU": "SIN", "SQU": "SQU", "SQUA": "SQU", "RAMP": "RAMP",
+                             "PULS": "PULS", "NOIS": "NOIS", "DC": "DC"}.get(value, value)
+                args[field] = value
 
     def _trim_history(self) -> None:
         """Retain system/session context and only the most recent four turns."""
@@ -929,6 +1911,195 @@ async def get_devices() -> dict[str, Any]:
         result["devices"] = runtime.broker.snapshot_devices()
         return result
     return {"devices": runtime.broker.snapshot_devices()}
+
+
+@app.get("/api/v1/safety/guide")
+async def get_safety_guide() -> dict[str, Any]:
+    """Return configured safety rules and live instrument conflicts for the portal."""
+    if runtime.session is not None:
+        state_reads = [
+            ("scope_read_state", {}),
+            ("psu_state", {"device_id": "psu"}),
+            ("fgen_state", {"device_id": "fgen", "channel": 1}),
+            ("fgen_state", {"device_id": "fgen", "channel": 2}),
+            ("dmm_state", {"device_id": "dmm"}),
+        ]
+        for tool_name, arguments in state_reads:
+            try:
+                await runtime.scope_tool(tool_name, arguments, "api")
+            except Exception:
+                # The current per-device snapshot below carries the connection
+                # error; one unreachable device must not hide other warnings.
+                continue
+    limits = runtime.broker.safety_limits or runtime.safety_limits
+    policy = runtime.broker.source_policy
+    devices = runtime.broker.snapshot_devices()
+    by_id = {device["device_id"]: device for device in devices}
+
+    active_sources: list[str] = []
+    psu = by_id.get("psu", {})
+    if bool(psu.get("state", {}).get("output_enabled")):
+        active_sources.append("psu")
+    fgen_state = by_id.get("fgen", {}).get("state", {})
+    fgen_channels = fgen_state.get("channels", {})
+    if bool(fgen_state.get("output_enabled")) or bool(fgen_state.get("channel_output_enabled")) or any(
+        bool(channel.get("channel_output_enabled", channel.get("output_enabled", False)))
+        for channel in fgen_channels.values() if isinstance(channel, dict)
+    ):
+        active_sources.append("fgen")
+    scope_state = by_id.get(runtime.broker.primary_device_id, {}).get("state", {})
+    if bool(scope_state.get("wgen", {}).get("enabled")):
+        active_sources.append(runtime.broker.primary_device_id)
+
+    issues: list[dict[str, Any]] = []
+    for device in devices:
+        if device.get("enabled") and not device.get("connected"):
+            issues.append({
+                "id": f"offline:{device['device_id']}", "severity": "error",
+                "device_id": device["device_id"], "title": f"{device['device_id']} is offline",
+                "detail": device.get("error") or "Connection is unavailable or could not be verified.",
+                "resolution": "Check instrument power, LAN cabling/address, VISA_RESOURCE configuration, then reconnect and verify identity.",
+            })
+    dmm_state = by_id.get("dmm", {}).get("state", {})
+    if dmm_state.get("function") == "RES" and active_sources:
+        issues.append({
+            "id": "dmm-res-source-conflict", "severity": "error", "device_id": "dmm",
+            "title": "DMM resistance mode conflicts with active source output",
+            "detail": f"DMM is in RES mode while these sources are active: {', '.join(active_sources)}.",
+            "resolution": "Turn off and verify every source output (PSU, FGEN channels, and scope WaveGen) before resistance measurements.",
+        })
+    if not policy["allow_simultaneous_sources"] and len(active_sources) > 1:
+        issues.append({
+            "id": "single-source-conflict", "severity": "error", "device_id": None,
+            "title": "Multiple source outputs are active under single-source policy",
+            "detail": f"Active sources: {', '.join(active_sources)}.",
+            "resolution": "Disable all but the one source required for this shared-bus wiring, then verify each output state.",
+        })
+
+    device_limits = limits.get("devices", {})
+    psu_limits = device_limits.get("psu", {})
+    psu_state = psu.get("state", {})
+    for field, minimum_key, maximum_key, unit in (
+        ("voltage_v", "min_voltage_v", "max_voltage_v", "V"),
+        ("current_limit_a", "min_current_limit_a", "max_current_limit_a", "A"),
+        ("ovp_level_v", "min_ovp_v", "max_ovp_v", "V"),
+    ):
+        value = psu_state.get(field)
+        minimum, maximum = psu_limits.get(minimum_key), psu_limits.get(maximum_key)
+        if isinstance(value, (int, float)) and minimum is not None and maximum is not None and not minimum <= value <= maximum:
+            output_active = bool(psu_state.get("output_enabled"))
+            issues.append({
+                "id": f"psu-limit:{field}", "severity": "error" if output_active else "warning",
+                "device_id": "psu", "title": f"Stored PSU {field} is outside the configured limit",
+                "detail": f"Readback is {value} {unit}; allowed range is {minimum} to {maximum} {unit}.",
+                "resolution": "Keep the PSU output OFF and configure this value within the displayed range before enabling it.",
+            })
+    if psu_state and psu_state.get("output_enabled") and not psu_state.get("ovp_enabled", False):
+        issues.append({
+            "id": "psu-ovp-disabled", "severity": "error", "device_id": "psu",
+            "title": "PSU output is on with OVP disabled",
+            "detail": "The output enable policy requires overvoltage protection.",
+            "resolution": "Turn the output off, enable OVP within configured limits, and verify the protection state before enabling again.",
+        })
+
+    fgen_limits = device_limits.get("fgen", {})
+    fgen_channels = fgen_state.get("channels", {})
+    if not fgen_channels and any(key in fgen_state for key in ("freq_hz", "vpp", "offset_v")):
+        fgen_channels = {str(fgen_state.get("channel", 1)): fgen_state}
+    for channel_id, channel_state in fgen_channels.items():
+        if not isinstance(channel_state, dict):
+            continue
+        channel = str(channel_id)
+        output_active = bool(channel_state.get("channel_output_enabled", channel_state.get("output_enabled", False)))
+        waveform = str(channel_state.get("function", "SIN")).upper()
+        if waveform not in fgen_limits.get("allowed_functions", []):
+            issues.append({
+                "id": f"fgen-limit:{channel}:function", "severity": "error" if output_active else "warning",
+                "device_id": "fgen", "title": f"FGEN CH{channel} waveform is outside the configured allowlist",
+                "detail": f"Readback is {waveform}; allowed waveforms are {fgen_limits.get('allowed_functions', [])}.",
+                "resolution": "Keep that channel output off and configure an allowed waveform.",
+            })
+        numeric_limits = [
+            ("freq_hz", "min_freq_hz", "max_freq_hz", "Hz"),
+            ("vpp", "min_vpp", "max_vpp", "Vpp"),
+            ("offset_v", "min_offset_v", "max_offset_v", "V"),
+            ("phase_deg", "min_phase_deg", "max_phase_deg", "degrees"),
+            ("duty_cycle", "min_duty_cycle", "max_duty_cycle", "%"),
+        ]
+        for field, minimum_key, maximum_key, unit in numeric_limits:
+            value = channel_state.get(field)
+            minimum, maximum = fgen_limits.get(minimum_key), fgen_limits.get(maximum_key)
+            if field == "freq_hz" and waveform in {"DC", "NOIS"}:
+                continue
+            if isinstance(value, (int, float)) and minimum is not None and maximum is not None and not minimum <= value <= maximum:
+                issues.append({
+                    "id": f"fgen-limit:{channel}:{field}", "severity": "error" if output_active else "warning",
+                    "device_id": "fgen", "title": f"Stored FGEN CH{channel} {field} is outside the configured limit",
+                    "detail": f"Readback is {value} {unit}; allowed range is {minimum} to {maximum} {unit}.",
+                    "resolution": "Keep this channel output OFF and configure the value within the displayed range before enabling it.",
+                })
+        load = str(channel_state.get("load", "")).upper()
+        allowed_loads = [str(value).upper() for value in fgen_limits.get("allowed_loads", [])]
+        load_allowed = load in allowed_loads
+        if load and allowed_loads and not load_allowed:
+            try:
+                numeric_load = float(load)
+                load_allowed = any(float(allowed) == numeric_load for allowed in allowed_loads)
+            except ValueError:
+                pass
+        if load and allowed_loads and not load_allowed:
+            issues.append({
+                "id": f"fgen-limit:{channel}:load", "severity": "error" if output_active else "warning",
+                "device_id": "fgen", "title": f"Stored FGEN CH{channel} load is outside the configured allowlist",
+                "detail": f"Readback is {load}; allowed loads are {allowed_loads}.",
+                "resolution": "Keep this channel output OFF and select an allowed output load.",
+            })
+
+    wgen_limits = limits.get("scope", {}).get("wgen", {})
+    wgen_state = scope_state.get("wgen", {})
+    if isinstance(wgen_state, dict) and wgen_state.get("enabled"):
+        for field, minimum_key, maximum_key, unit in (
+            ("freq_hz", "min_freq_hz", "max_freq_hz", "Hz"),
+            ("vpp", "min_vpp", "max_vpp", "Vpp"),
+            ("offset_v", "min_offset_v", "max_offset_v", "V"),
+        ):
+            value = wgen_state.get(field)
+            minimum, maximum = wgen_limits.get(minimum_key), wgen_limits.get(maximum_key)
+            if isinstance(value, (int, float)) and minimum is not None and maximum is not None and not minimum <= value <= maximum:
+                issues.append({
+                    "id": f"scope-wgen-limit:{field}", "severity": "error", "device_id": runtime.broker.primary_device_id,
+                    "title": f"Active scope WaveGen {field} is outside the configured limit",
+                    "detail": f"Readback is {value} {unit}; allowed range is {minimum} to {maximum} {unit}.",
+                    "resolution": "Disable scope WaveGen and configure the value within the displayed range before enabling it.",
+                })
+
+    source_rules = [
+        {
+            "id": "source-concurrency", "title": "Source output concurrency",
+            "mode": policy["mode"], "allow_simultaneous_sources": policy["allow_simultaneous_sources"],
+            "sources": policy["source_ids"], "description": policy["wiring_description"],
+            "resolution": "Use single_source for shared-bus wiring. Enable multi_source only when source outputs are wired to intentionally separate DUT ports and each combination has been reviewed.",
+        },
+        {
+            "id": "dmm-resistance", "title": "DMM resistance interlock",
+            "description": "DMM RES is refused whenever PSU, FGEN, or scope WaveGen output is active, regardless of simultaneous-source policy.",
+            "sources": policy["source_ids"],
+            "resolution": "Disable and verify every source output before configuring or reading DMM resistance.",
+        },
+        {
+            "id": "startup-safe-state", "title": "Startup and error state",
+            "description": "Source outputs are forced OFF during startup/reset and are shut down on failed enable paths.",
+            "resolution": "Read back each source output state before measurement or enabling a source.",
+        },
+    ]
+    return {
+        "policy": policy,
+        "limits": limits,
+        "devices": devices,
+        "active_sources": active_sources,
+        "rules": source_rules,
+        "issues": issues,
+    }
 
 
 @app.get("/api/v1/scope/state")
@@ -1214,6 +2385,7 @@ async def post_chat(request: ChatRequest) -> dict[str, Any]:
 async def reset_chat() -> dict[str, bool]:
     async with runtime.chat_lock:
         runtime.history = [{"role": "system", "content": SYSTEM_PROMPT}, runtime.session_context]
+        runtime.last_user_prompt = ""
     return {"ok": True}
 
 

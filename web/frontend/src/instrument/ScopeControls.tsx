@@ -85,7 +85,7 @@ export default function ScopeControls({ state, mutate, pending, measurements, on
       <section className="faceplate-section">
         <h3>Horizontal</h3>
         <div className="knob-pair">
-          <RotaryKnob label="Timebase · s/div" value={state.timebase_s} min={timebaseSteps[0]} max={timebaseSteps[timebaseSteps.length - 1]} step={state.timebase_s < 0.000001 ? 1e-8 : state.timebase_s / 10} accent="#d6dce6" format={formatSeconds} onChange={updateTimebase} />
+          <RotaryKnob editable label="Timebase · s/div" value={state.timebase_s} min={timebaseSteps[0]} max={timebaseSteps[timebaseSteps.length - 1]} step={state.timebase_s < 0.000001 ? 1e-8 : state.timebase_s / 10} accent="#d6dce6" format={formatSeconds} onChange={updateTimebase} />
           <label className="compact-control"><span>Position · s</span><input type="number" value={state.horizontal_position_s} step="0.000001" onChange={(event) => {
             const position_s = Number(event.target.value)
             patch('/api/v1/scope/horizontal', { position_s }, (current) => ({ ...current, horizontal_position_s: position_s }), true)
@@ -102,7 +102,7 @@ export default function ScopeControls({ state, mutate, pending, measurements, on
             const slope = event.target.value as 'POS' | 'NEG'
             patch('/api/v1/scope/trigger', { source: state.trigger.source, level_v: state.trigger.level_v, slope, sweep: state.trigger.sweep }, (current) => ({ ...current, trigger: { ...current.trigger, slope } }))
           }}><option value="POS">Rising</option><option value="NEG">Falling</option></select></label></div>
-        <RotaryKnob label="Trigger level · V" value={state.trigger.level_v} min={-40} max={40} step={0.01} accent="#e5e7eb" format={(value) => `${value.toPrecision(4)} V`} onChange={updateTrigger} />
+        <RotaryKnob editable label="Trigger level · V" value={state.trigger.level_v} min={-40} max={40} step={0.01} accent="#e5e7eb" format={(value) => `${value.toPrecision(4)} V`} onChange={updateTrigger} />
         <button className="instrument-action force-trigger" onClick={() => patch('/api/v1/scope/trigger/force', {}, (current) => current)}><Zap size={12} /> Force</button>
       </section>
     </div>
@@ -113,13 +113,15 @@ export default function ScopeControls({ state, mutate, pending, measurements, on
         {[1, 2, 3, 4].map((number) => {
           const config = state.channels[number]
           const color = channelColors[number - 1]
-          const scaleIndex = verticalSteps.reduce((best, item, index) => Math.abs(item - config.scale_v) < Math.abs(verticalSteps[best] - config.scale_v) ? index : best, 0)
+          // The scope accepts 500 µV/div × probe and up; hide knob steps it would reject.
+          const steps = verticalSteps.filter((item) => item >= 0.0005 * (config.probe || 10) - 1e-12)
+          const scaleIndex = steps.reduce((best, item, index) => Math.abs(item - config.scale_v) < Math.abs(steps[best] - config.scale_v) ? index : best, 0)
           const updateScaleIndex = (nextIndex: number, continuous: boolean) => {
-            const scale_v = verticalSteps[Math.max(0, Math.min(verticalSteps.length - 1, nextIndex))]
+            const scale_v = steps[Math.max(0, Math.min(steps.length - 1, nextIndex))]
             updateChannel(number, { scale_v }, continuous)
           }
           return <div className={`channel-deck-column ${config.enabled ? 'channel-enabled' : 'channel-disabled'}`} key={number} style={{ '--channel-color': color } as React.CSSProperties}>
-            <RotaryKnob label={`CH${number} V/div`} value={scaleIndex} min={0} max={verticalSteps.length - 1} step={1} accent={color} format={(index) => `${verticalSteps[Math.round(index)]} V`} onChange={(index, continuous) => updateScaleIndex(Math.round(index), continuous)} />
+            <RotaryKnob label={`CH${number} V/div`} value={scaleIndex} min={0} max={steps.length - 1} step={1} accent={color} format={(index) => `${steps[Math.round(index)]} V`} onChange={(index, continuous) => updateScaleIndex(Math.round(index), continuous)} />
             <button className="channel-key" aria-pressed={config.enabled} onClick={() => { setActiveChannel(number); updateChannel(number, { enabled: !config.enabled }) }}><span>{number}</span><small>{config.enabled ? 'ON' : 'OFF'}</small></button>
           </div>
         })}
@@ -127,7 +129,7 @@ export default function ScopeControls({ state, mutate, pending, measurements, on
       <div className="active-channel-strip" style={{ '--channel-color': channelColors[activeChannel - 1] } as React.CSSProperties}>
         <div className="active-channel-heading"><b>CH{activeChannel}</b><span>CHANNEL SETTINGS</span></div>
         <div className="active-channel-fields">
-          <RotaryKnob label="Offset · V" value={channel.offset_v} min={-40} max={40} step={0.01} accent={channelColors[activeChannel - 1]} format={(value) => `${value.toPrecision(3)} V`} onChange={(offset_v, continuous) => updateChannel(activeChannel, { offset_v }, continuous)} />
+          <RotaryKnob editable label="Offset · V" value={channel.offset_v} min={-40} max={40} step={0.01} accent={channelColors[activeChannel - 1]} format={(value) => `${value.toPrecision(3)} V`} onChange={(offset_v, continuous) => updateChannel(activeChannel, { offset_v }, continuous)} />
           <label className="compact-control"><span>Coupling</span><select value={channel.coupling} onChange={(event) => updateChannel(activeChannel, { coupling: event.target.value as 'AC' | 'DC' })}><option>DC</option><option>AC</option></select></label>
           <label className="compact-control"><span>Probe</span><select value={channel.probe} onChange={(event) => updateChannel(activeChannel, { probe: Number(event.target.value) })}>{[1, 10, 100, 1000].map((value) => <option key={value} value={value}>{value}×</option>)}</select></label>
           <div className="channel-options">
@@ -207,10 +209,14 @@ export default function ScopeControls({ state, mutate, pending, measurements, on
         <div className="section-heading-inline"><h3>Gen Out</h3><button className={`toggle-switch ${state.wgen.enabled ? 'on' : ''}`} aria-label="Toggle waveform generator" aria-pressed={state.wgen.enabled} onClick={() => patch('/api/v1/scope/wgen', { ...state.wgen, enabled: !state.wgen.enabled }, (current) => ({ ...current, wgen: { ...current.wgen, enabled: !current.wgen.enabled } }))}><i /></button></div>
         <label className="compact-control"><span>Waveform</span><select value={state.wgen.function} onChange={(event) => patch('/api/v1/scope/wgen', { ...state.wgen, function: event.target.value }, (current) => ({ ...current, wgen: { ...current.wgen, function: event.target.value as ScopeState['wgen']['function'] } }))}>{['SIN', 'SQU', 'RAMP', 'DC'].map((value) => <option key={value}>{value}</option>)}</select></label>
         <div className="gen-knobs">
-          <RotaryKnob label="Frequency" value={state.wgen.freq_hz} min={0.1} max={20_000_000} step={100} accent="#d6dce6" format={formatHz} onChange={(freq_hz, continuous) => patch('/api/v1/scope/wgen', { ...state.wgen, freq_hz }, (current) => ({ ...current, wgen: { ...current.wgen, freq_hz } }), continuous)} />
+          <RotaryKnob editable label="Frequency" value={state.wgen.freq_hz} min={0.1} max={20_000_000} step={100} accent="#d6dce6" format={formatHz} onChange={(freq_hz, continuous) => patch('/api/v1/scope/wgen', { ...state.wgen, freq_hz }, (current) => ({ ...current, wgen: { ...current.wgen, freq_hz } }), continuous)} />
           <label className="compact-control"><span>Amplitude · Vpp</span><input type="number" min="0.02" max="5" step="0.01" value={state.wgen.vpp} onChange={(event) => {
             const vpp = Number(event.target.value)
             patch('/api/v1/scope/wgen', { ...state.wgen, vpp }, (current) => ({ ...current, wgen: { ...current.wgen, vpp } }))
+          }} /></label>
+          <label className="compact-control"><span>Offset · V</span><input type="number" min="-2.5" max="2.5" step="0.01" value={state.wgen.offset_v} onChange={(event) => {
+            const offset_v = Number(event.target.value)
+            patch('/api/v1/scope/wgen', { ...state.wgen, offset_v }, (current) => ({ ...current, wgen: { ...current.wgen, offset_v } }))
           }} /></label>
         </div>
       </section>

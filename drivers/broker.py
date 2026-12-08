@@ -97,8 +97,10 @@ class InstrumentBroker:
     """Manage independent device locks while keeping the legacy scope interface."""
 
     def __init__(self, resource: str, devices: list[dict[str, Any]] | None = None,
-                 primary_device_id: str = "scope", backend: str = "sim") -> None:
+                 primary_device_id: str = "scope", backend: str = "sim",
+                 safety_limits: dict[str, Any] | None = None) -> None:
         self.primary_device_id = primary_device_id
+        self.safety_limits = deepcopy(safety_limits or {})
         self.devices: dict[str, DeviceBroker] = {}
         configured = devices or [{
             "device_id": primary_device_id, "type": "oscilloscope", "model": "Keysight DSOX1204G",
@@ -109,6 +111,23 @@ class InstrumentBroker:
             self.register_device(item, backend=backend, default_resource=resource)
         if primary_device_id not in self.devices:
             raise ValueError(f"Primary device {primary_device_id!r} is missing from the inventory")
+
+    @property
+    def source_policy(self) -> dict[str, Any]:
+        """Return the shared bench source policy for API, UI, and status views."""
+        bench = self.safety_limits.get("bench", {})
+        allow_simultaneous = bench.get("allow_simultaneous_sources", False) is True
+        return {
+            "allow_simultaneous_sources": allow_simultaneous,
+            "mode": "multi_source" if allow_simultaneous else "single_source",
+            "wiring_description": str(bench.get(
+                "wiring_description",
+                "Simultaneous source outputs are disabled by the bench policy." if not allow_simultaneous
+                else "Simultaneous source outputs are enabled by the bench wiring policy.",
+            )),
+            "source_ids": ["psu", "fgen", self.primary_device_id],
+            "dmm_resistance_requires_all_sources_off": True,
+        }
 
     def register_device(self, config: dict[str, Any], backend: str | None = None,
                         default_resource: str = "") -> DeviceBroker:

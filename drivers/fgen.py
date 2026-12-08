@@ -3,6 +3,7 @@
 from typing import Any
 
 import pyvisa
+from safety.units import normalize_fgen_load
 
 
 class FunctionGeneratorDriver:
@@ -81,7 +82,7 @@ class FunctionGeneratorDriver:
                   offset_v: float, load: str = "INF", channel: int = 1,
                   phase_deg: float = 0.0, duty_cycle: float = 50.0) -> dict[str, Any]:
         normalized = function.upper()
-        output_load = load.upper()
+        output_load = normalize_fgen_load(load)
         if normalized not in self._functions:
             raise ValueError(f"Unsupported 33522B waveform: {function}")
         if output_load not in self._loads:
@@ -110,8 +111,16 @@ class FunctionGeneratorDriver:
                 self.inst.write(f":SOUR{channel}:FUNC:PULS:DCYC {float(duty_cycle):.12g}")
             # Detect rejected settings before issuing any readback queries;
             # otherwise an invalid query can mask the original SCPI error.
-            self._assert_no_errors()
+            # -221 "Settings conflict" means the 33522B applied the request and
+            # adjusted a dependent value (e.g. pulse edge times); keep it as a
+            # warning and let the readback show what the instrument now has.
+            errors = self.drain_errors()
+            fatal = [error for error in errors if not error.lstrip("+").startswith("-221")]
+            if fatal:
+                raise RuntimeError("33522B SCPI error: " + "; ".join(fatal))
             result = self.read_state(channel)
+            if errors:
+                result["warnings"] = errors
             return result
         except Exception as exc:
             shutdown_error: Exception | None = None
@@ -137,9 +146,10 @@ class FunctionGeneratorDriver:
         self._assert_no_errors()
         if actual != bool(enabled):
             raise RuntimeError(f"33522B output state mismatch: requested {enabled}, read {actual}")
+        self._channels[channel]["channel_output_enabled"] = actual
         self._channels[channel]["output_enabled"] = actual
         return {"channel": channel, "channel_output_enabled": actual,
-                "output_enabled": any(value["channel_output_enabled"] for value in self._channels.values()),
+                "output_enabled": any(value.get("channel_output_enabled", False) for value in self._channels.values()),
                 "channels": {number: dict(value) for number, value in self._channels.items()}}
 
     def read_state(self, channel: int = 1) -> dict[str, Any]:
@@ -150,8 +160,13 @@ class FunctionGeneratorDriver:
             load = "INF"
         else:
             try:
-                if abs(float(load)) >= 1e36:
+                numeric_load = float(load)
+                if abs(numeric_load) >= 1e36:
                     load = "INF"
+                else:
+                    # The 33522B answers in exponent form (+5.000000000000000E+01);
+                    # report the same "50" token the API and limits accept.
+                    load = f"{numeric_load:g}"
             except ValueError:
                 pass
         prefix = f":SOUR{channel}"
@@ -171,9 +186,9 @@ class FunctionGeneratorDriver:
         }
         self._channels[channel].update(result)
         for number in (1, 2):
-            self._channels[number]["channel_output_enabled"] = (
-                str(self.inst.query(f":OUTP{number}?")).strip().upper() in {"1", "ON"}
-            )
+            enabled = str(self.inst.query(f":OUTP{number}?")).strip().upper() in {"1", "ON"}
+            self._channels[number]["channel_output_enabled"] = enabled
+            self._channels[number]["output_enabled"] = enabled
         result["output_enabled"] = any(item["channel_output_enabled"] for item in self._channels.values())
         result["channels"] = {number: dict(item) for number, item in self._channels.items()}
         self._assert_no_errors()
