@@ -5,7 +5,7 @@ import { createDefaultScopeState, type ScopeState } from './scopeModel'
 export type Toast = { id: number; message: string }
 export type DeviceSnapshot = {
   device_id: string
-  type: 'oscilloscope' | 'psu' | 'dmm'
+  type: 'oscilloscope' | 'psu' | 'fgen' | 'dmm'
   model: string
   backend: 'sim' | 'hardware'
   enabled: boolean

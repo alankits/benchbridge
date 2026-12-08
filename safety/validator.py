@@ -252,6 +252,59 @@ class SafetyValidator:
         self._range("vpp", args.vpp, limits["min_vpp"], limits["max_vpp"], "Vpp")
         self._range("offset_v", args.offset_v, limits["min_offset_v"], limits["max_offset_v"], "V")
 
+    def validate_psu(self, device_limits: dict[str, Any], voltage_v: float, current_limit_a: float,
+                     ovp_level_v: float | None = None) -> None:
+        if not math.isfinite(voltage_v) or not device_limits["min_voltage_v"] <= voltage_v <= device_limits["max_voltage_v"]:
+            raise SafetyRefusalError(
+                f"Requested voltage_v={voltage_v}; allowed range from limits.yaml is "
+                f"{device_limits['min_voltage_v']} to {device_limits['max_voltage_v']} V"
+            )
+        if not math.isfinite(current_limit_a) or not device_limits["min_current_limit_a"] <= current_limit_a <= device_limits["max_current_limit_a"]:
+            raise SafetyRefusalError(
+                f"Requested current_limit_a={current_limit_a}; allowed range from limits.yaml is "
+                f"{device_limits['min_current_limit_a']} to {device_limits['max_current_limit_a']} A"
+            )
+        if ovp_level_v is not None:
+            self._range("ovp_level_v", ovp_level_v, device_limits["min_ovp_v"], device_limits["max_ovp_v"], "V")
+
+    def validate_fgen(self, device_limits: dict[str, Any], function: str, freq_hz: float,
+                      vpp: float, offset_v: float, load: str,
+                      phase_deg: float = 0.0, duty_cycle: float = 50.0) -> None:
+        allowed = device_limits["allowed_functions"]
+        normalized = function.upper()
+        if normalized not in allowed:
+            raise SafetyRefusalError(f"Requested function={function!r}; allowed functions from limits.yaml: {allowed}")
+        if normalized not in {"DC", "NOIS"}:
+            self._range("freq_hz", freq_hz, device_limits["min_freq_hz"], device_limits["max_freq_hz"], "Hz")
+        self._range("vpp", vpp, device_limits["min_vpp"], device_limits["max_vpp"], "Vpp")
+        self._range("offset_v", offset_v, device_limits["min_offset_v"], device_limits["max_offset_v"], "V")
+        self._range("phase_deg", phase_deg, device_limits["min_phase_deg"], device_limits["max_phase_deg"], "degrees")
+        if normalized in {"SQU", "RAMP", "PULS"}:
+            self._range("duty_cycle", duty_cycle, device_limits["min_duty_cycle"], device_limits["max_duty_cycle"], "%")
+        normalized_load = load.upper()
+        allowed_loads = [str(value).upper() for value in device_limits["allowed_loads"]]
+        if normalized_load not in allowed_loads:
+            raise SafetyRefusalError(f"Requested load={load!r}; allowed output loads from limits.yaml: {allowed_loads}")
+
+    def validate_dmm_function(self, device_limits: dict[str, Any], function: str) -> None:
+        allowed = device_limits["allowed_functions"]
+        if function not in allowed:
+            raise SafetyRefusalError(f"Requested DMM function={function!r}; allowed functions from limits.yaml: {allowed}")
+
+    def validate_dmm_settings(self, device_limits: dict[str, Any], function: str, range_value: str | float,
+                              nplc: float, trigger: str, null_offset_v: float) -> None:
+        self.validate_dmm_function(device_limits, function)
+        if str(range_value).upper() != "AUTO":
+            maximum = device_limits["max_voltage_v"] if function == "DCV" else device_limits["max_resistance_ohm"]
+            self._range("range", float(range_value), 0.001, maximum,
+                        "V" if function == "DCV" else "ohm")
+        if nplc not in device_limits["allowed_nplc"]:
+            raise SafetyRefusalError(f"Requested NPLC={nplc}; allowed values from limits.yaml: {device_limits['allowed_nplc']}")
+        if trigger not in device_limits["allowed_trigger_modes"]:
+            raise SafetyRefusalError(f"Requested trigger={trigger!r}; allowed values from limits.yaml: {device_limits['allowed_trigger_modes']}")
+        self._range("null_offset_v", null_offset_v, -device_limits["max_null_offset_v"],
+                    device_limits["max_null_offset_v"], "V")
+
     def validate_default_setup(self) -> None:
         return None
 

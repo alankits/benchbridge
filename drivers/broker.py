@@ -6,6 +6,27 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 
+_DEVICE_ID_ALIASES = {
+    "scope": {"scope", "scope001", "dsox1204g", "oscilloscope", "oscilloscope001"},
+    "psu": {"psu", "psu001", "e36103b", "powersupply", "powersupply001"},
+    "fgen": {"fgen", "fg001", "33522b", "33500b", "functiongenerator", "functiongenerator001"},
+    "dmm": {"dmm", "dmm001", "34461a", "digitalmultimeter", "digitalmultimeter001"},
+}
+
+
+def normalize_device_id(device_id: str | None, expected_device_id: str) -> str:
+    """Resolve omitted IDs and known front-panel/model aliases to inventory IDs."""
+    if expected_device_id not in _DEVICE_ID_ALIASES:
+        raise ValueError(f"Unsupported canonical device_id: {expected_device_id!r}")
+    if device_id is None or not str(device_id).strip():
+        return expected_device_id
+    supplied = str(device_id).strip()
+    compact = "".join(character for character in supplied.lower() if character.isalnum())
+    if compact in _DEVICE_ID_ALIASES[expected_device_id]:
+        return expected_device_id
+    return supplied
+
+
 def _initial_scope_state() -> dict[str, Any]:
     return {
         "channels": {i: {"enabled": True, "scale_v": 1.0, "offset_v": 0.0,
@@ -25,9 +46,17 @@ def _initial_scope_state() -> dict[str, Any]:
 def _initial_device_state(device_type: str) -> dict[str, Any]:
     if device_type == "psu":
         return {"voltage_v": 0.0, "current_limit_a": 0.0, "output_enabled": False,
-                "measured_voltage_v": 0.0, "measured_current_a": 0.0}
+                "measured_voltage_v": 0.0, "measured_current_a": 0.0, "power_w": 0.0,
+                "ovp_enabled": True, "ovp_level_v": 12.0, "ocp_enabled": True,
+                "error_active": False, "terminal": "FRONT", "remote": False, "locked": False}
     if device_type == "dmm":
-        return {"function": "DCV", "value": None, "unit": "V"}
+        return {"function": "DCV", "value": None, "unit": "V", "range": "AUTO", "nplc": 1.0,
+                "auto_zero": True, "null_enabled": False, "null_offset": 0.0, "trigger_mode": "AUTO"}
+    if device_type == "fgen":
+        return {"function": "SIN", "channel": 1, "freq_hz": 1000.0, "vpp": 1.0,
+                "offset_v": 0.0, "phase_deg": 0.0, "duty_cycle": 50.0,
+                "load": "INF", "output_enabled": False,
+                "channels": {1: {"channel_output_enabled": False}, 2: {"channel_output_enabled": False}}}
     return _initial_scope_state()
 
 

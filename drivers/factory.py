@@ -8,9 +8,11 @@ import yaml
 
 from sim import SimScopeDriver
 from sim.dmm_sim import SimDigitalMultimeterDriver
+from sim.fgen_sim import SimFunctionGeneratorDriver
 from sim.psu_sim import SimPowerSupplyDriver
 
 from .dmm import DigitalMultimeterDriver
+from .fgen import FunctionGeneratorDriver
 from .psu import PowerSupplyDriver
 from .scope import ScopeDriver
 
@@ -33,7 +35,7 @@ def load_inventory(path: str | Path | None = None) -> dict[str, Any]:
         raise ValueError("Inventory 'devices' must be a list or mapping")
     devices: list[dict[str, Any]] = []
     seen: set[str] = set()
-    valid_types = {"oscilloscope", "scope", "psu", "power_supply", "dmm", "multimeter"}
+    valid_types = {"oscilloscope", "scope", "psu", "power_supply", "dmm", "multimeter", "fgen", "function_generator"}
     for item in entries:
         if not isinstance(item, dict):
             raise ValueError("Each inventory device must be a mapping")
@@ -52,7 +54,7 @@ def load_inventory(path: str | Path | None = None) -> dict[str, Any]:
         device["device_id"] = device_id
         device["type"] = {"scope": "oscilloscope", "power_supply": "psu", "multimeter": "dmm"}.get(device_type, device_type)
         device["enabled"] = bool(device["enabled"])
-        resource_env = {"oscilloscope": "VISA_RESOURCE", "psu": "PSU_VISA_RESOURCE", "dmm": "DMM_VISA_RESOURCE"}[device["type"]]
+        resource_env = {"oscilloscope": "VISA_RESOURCE", "psu": "PSU_VISA_RESOURCE", "dmm": "DMM_VISA_RESOURCE", "fgen": "FGEN_VISA_RESOURCE"}[device["type"]]
         device["visa_resource"] = os.environ.get(resource_env, str(device["visa_resource"]))
         seen.add(device_id)
         devices.append(device)
@@ -73,7 +75,7 @@ def load_inventory(path: str | Path | None = None) -> dict[str, Any]:
 
 
 def device_resource(device: dict[str, Any]) -> str:
-    env_name = {"oscilloscope": "VISA_RESOURCE", "psu": "PSU_VISA_RESOURCE", "dmm": "DMM_VISA_RESOURCE"}.get(device["type"])
+    env_name = {"oscilloscope": "VISA_RESOURCE", "psu": "PSU_VISA_RESOURCE", "dmm": "DMM_VISA_RESOURCE", "fgen": "FGEN_VISA_RESOURCE"}.get(device["type"])
     return os.environ.get(env_name, str(device["visa_resource"])) if env_name else str(device["visa_resource"])
 
 
@@ -83,11 +85,11 @@ def create_device_driver(device: dict[str, Any], backend: str = "sim") -> Any:
         raise RuntimeError(f"Instrument {device['device_id']} is disabled in the inventory")
     kind = str(device["type"]).lower()
     if backend == "sim":
-        constructors = {"oscilloscope": SimScopeDriver, "psu": SimPowerSupplyDriver, "dmm": SimDigitalMultimeterDriver}
+        constructors = {"oscilloscope": SimScopeDriver, "psu": SimPowerSupplyDriver, "dmm": SimDigitalMultimeterDriver, "fgen": SimFunctionGeneratorDriver}
         if kind in constructors:
             return constructors[kind]()
     elif backend == "hardware":
-        constructors = {"oscilloscope": ScopeDriver, "psu": PowerSupplyDriver, "dmm": DigitalMultimeterDriver}
+        constructors = {"oscilloscope": ScopeDriver, "psu": PowerSupplyDriver, "dmm": DigitalMultimeterDriver, "fgen": FunctionGeneratorDriver}
         if kind in constructors:
             return constructors[kind](device_resource(device))
     else:

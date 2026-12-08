@@ -7,7 +7,6 @@ import atexit
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
-import math
 import os
 from pathlib import Path
 import signal
@@ -26,6 +25,7 @@ except (ImportError, ModuleNotFoundError):  # MCP SDK 2 renamed FastMCP to MCPSe
     from mcp.server.mcpserver import MCPServer as FastMCP
 
 from data import DataStore
+from drivers.broker import normalize_device_id
 from drivers.factory import create_device_driver, get_scope, load_inventory
 from safety import SafetyRefusalError, SafetyValidator
 
@@ -35,8 +35,28 @@ EXPECTED_TOOLS = {
     "scope_acquire", "scope_default_setup", "scope_clear_display", "scope_set_horizontal_position",
     "scope_set_acquisition_type", "scope_set_trigger_sweep", "scope_force_trigger", "scope_math",
     "scope_fft", "scope_cursors", "scope_setup_slot", "bench_devices",
-    "psu_configure", "psu_output", "psu_measure", "dmm_configure", "dmm_read",
+    "psu_configure", "psu_output", "psu_measure", "psu_state", "psu_protection", "psu_clear_error",
+    "fgen_configure", "fgen_output", "fgen_state", "dmm_configure", "dmm_read", "dmm_state",
 }
+
+
+class UnavailableScopeDriver:
+    """Keep the MCP service available when the primary scope cannot be opened."""
+
+    def __init__(self, resource: str, error: Exception) -> None:
+        self.resource = resource
+        self.error = f"Could not connect to scope at {resource!r}: {error}"
+
+    def safe_shutdown(self) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "rm":
+            return None
+        raise ConnectionError(self.error)
 
 Channel = Annotated[int, Field(ge=1, le=4)]
 Slot = Annotated[int, Field(ge=0, le=9)]
@@ -45,7 +65,10 @@ ChannelScale = Annotated[float | None, Field(ge=0.001, le=10.0)]
 ChannelOffset = Annotated[float | None, Field(ge=-40.0, le=40.0)]
 CursorX = Annotated[float | None, Field(ge=-50.0, le=20_000_000.0)]
 CursorY = Annotated[float | None, Field(ge=-40.0, le=40.0)]
-Timebase = Annotated[float, Field(ge=5e-9, le=50.0)]
+Timebase = Annotated[float, Field(
+    ge=5e-9, le=50.0,
+    description="Seconds per division. Convert units before calling; for example 500 us/div is 0.0005 seconds/div.",
+)]
 HorizontalPosition = Annotated[float, Field(ge=-50.0, le=50.0)]
 TriggerLevel = Annotated[float, Field(ge=-40.0, le=40.0)]
 Probe = Literal[1.0, 10.0, 100.0, 1000.0] | None
@@ -109,8 +132,15 @@ class BenchService:
     psu_configure: Callable[[str, float, float], dict[str, Any]]
     psu_output: Callable[[str, bool], dict[str, Any]]
     psu_measure: Callable[[str], dict[str, Any]]
+    psu_state: Callable[[str], dict[str, Any]]
+    psu_protection: Callable[..., dict[str, Any]]
+    psu_clear_error: Callable[[str], dict[str, Any]]
+    fgen_configure: Callable[..., dict[str, Any]]
+    fgen_output: Callable[[str, bool], dict[str, Any]]
+    fgen_state: Callable[[str], dict[str, Any]]
     dmm_configure: Callable[[str, str], dict[str, Any]]
     dmm_read: Callable[[str], dict[str, Any]]
+    dmm_state: Callable[[str], dict[str, Any]]
     device_drivers: dict[str, Any]
 
     def close(self) -> None:
@@ -120,6 +150,17 @@ class BenchService:
                     if driver is self.scope and hasattr(driver, "safe_shutdown"):
                         driver.safe_shutdown()
                     driver.close()
+                except Exception:
+                    pass
+            # PyVISA returns the same ResourceManager for each @py driver.
+            # Close instrument sessions first, then close each shared manager
+            # once; closing one driver's manager during iteration kills the
+            # remaining instruments' sessions.
+            managers = {id(manager): manager for driver in self.device_drivers.values()
+                        if (manager := getattr(driver, "rm", None)) is not None}
+            for manager in managers.values():
+                try:
+                    manager.close()
                 except Exception:
                     pass
         finally:
@@ -137,7 +178,17 @@ def create_server(
     inventory = load_inventory()
     primary_device_id = inventory["primary_device_id"]
     primary = next(device for device in inventory["devices"] if device["device_id"] == primary_device_id)
-    scope = get_scope(backend, resource=os.environ.get("VISA_RESOURCE", primary["visa_resource"]))
+    scope_resource = os.environ.get("VISA_RESOURCE", primary["visa_resource"])
+    try:
+        scope = get_scope(backend, resource=scope_resource)
+        primary["connected"] = True
+        primary["error"] = None
+    except Exception as exc:
+        if backend != "hardware":
+            raise
+        scope = UnavailableScopeDriver(scope_resource, exc)
+        primary["connected"] = False
+        primary["error"] = scope.error
     validator = SafetyValidator()
     store = DataStore(db_path)
     run_id = store.start_run(task="mcp_session", backend=backend, model_name="mcp_client")
@@ -148,13 +199,27 @@ def create_server(
     device_by_id = {str(device["device_id"]): device for device in inventory["devices"]}
     device_states = {
         str(device["device_id"]): ({"voltage_v": 0.0, "current_limit_a": 0.0, "output_enabled": False,
+                                     "ovp_enabled": True, "ovp_level_v": 12.0, "ocp_enabled": True,
                                      "measured_voltage_v": 0.0, "measured_current_a": 0.0}
                                     if device["type"] == "psu" else
-                                    {"function": "DCV", "value": None, "unit": "V"}
-                                    if device["type"] == "dmm" else {})
+                                    {"function": "DCV", "value": None, "unit": "V", "range": "AUTO",
+                                     "nplc": 1.0, "auto_zero": True, "null_enabled": False,
+                                     "null_offset": 0.0, "trigger_mode": "AUTO"}
+                                    if device["type"] == "dmm" else
+                                    {"function": "SIN", "channel": 1, "freq_hz": 1000.0, "vpp": 1.0,
+                                     "offset_v": 0.0, "phase_deg": 0.0, "duty_cycle": 50.0,
+                                     "load": "INF", "output_enabled": False,
+                                     "channels": {1: {"channel_output_enabled": False}, 2: {"channel_output_enabled": False}}}
+                                    if device["type"] == "fgen" else {})
         for device in inventory["devices"]
     }
     shadow_state = _initial_scope_state()
+    source_interlock = RLock()
+    try:
+        scope.safe_shutdown()
+    except Exception:
+        pass
+    shadow_state["wgen"]["enabled"] = False
     atexit.register(scope.safe_shutdown)
 
     def get_device_driver(device_id: str, expected_type: str) -> Any:
@@ -176,6 +241,80 @@ def create_server(
         limits = dict(profiles.get(profile_name, {}))
         limits.update({key: value for key, value in device.get("safety", {}).items() if key != "profile"})
         return limits
+
+    def active_source_ids() -> list[str]:
+        active = [device_id for device_id, state in device_states.items()
+                  if device_id in {"psu", "fgen"} and bool(state.get("output_enabled"))]
+        if bool(shadow_state["wgen"].get("enabled")):
+            active.append(primary_device_id)
+        return active
+
+    def require_no_active_source(device_id: str) -> None:
+        if device_states.get("dmm", {}).get("function") == "RES":
+            raise SafetyRefusalError("Cannot enable a source while the DMM is configured for resistance; select DCV or ACV first")
+        try:
+            live_scope = scope.read_state()
+            shadow_state["wgen"].update(live_scope.get("wgen", {}))
+            for source_id in ("psu", "fgen"):
+                if source_id == device_id:
+                    continue
+                config = device_by_id.get(source_id)
+                if config and config.get("enabled", False):
+                    driver = get_device_driver(source_id, config["type"])
+                    device_states[source_id].update(driver.read_state())
+        except Exception as exc:
+            raise SafetyRefusalError(f"Cannot verify all source outputs are OFF; output enable refused: {exc}") from exc
+        active = [source_id for source_id in active_source_ids() if source_id != device_id]
+        if active:
+            raise SafetyRefusalError(
+                f"Cannot enable {device_id} while source output(s) {active} are active; "
+                "disable all other source outputs first"
+            )
+
+    def require_sources_off_for_resistance() -> None:
+        # Opening an uninitialized source constructs its driver in an OFF state.
+        for source_id in ("psu", "fgen"):
+            config = device_by_id.get(source_id)
+            if config and config.get("enabled", False):
+                driver = get_device_driver(source_id, config["type"])
+                try:
+                    device_states[source_id].update(driver.read_state())
+                except AttributeError:
+                    pass
+        try:
+            live_scope = scope.read_state()
+            shadow_state["wgen"].update(live_scope.get("wgen", {}))
+        except Exception as exc:
+            raise RuntimeError(f"Could not verify scope generator output before DMM resistance mode: {exc}") from exc
+        active = active_source_ids()
+        if active:
+            raise SafetyRefusalError(
+                f"Resistance measurement refused while source output(s) {active} are active; disable them first"
+            )
+
+    # Connect auxiliaries at startup; source drivers actively force OUTP OFF.
+    # A disconnected auxiliary is recorded locally; the broker remains usable,
+    # but interlocked source enables fail closed until every output can be verified.
+    for source_id in ("psu", "fgen", "dmm"):
+        config = device_by_id.get(source_id)
+        if config and config.get("enabled", False):
+            try:
+                source_driver = get_device_driver(source_id, config["type"])
+                if hasattr(source_driver, "read_state"):
+                    device_states[source_id].update(source_driver.read_state())
+                    if source_id == "fgen":
+                        second_channel = source_driver.read_state(2)
+                        device_states[source_id]["channels"].update(second_channel.get("channels", {}))
+                config["connected"] = True
+            except Exception as exc:
+                config["connected"] = False
+                config["error"] = f"Could not initialize {source_id}; output state unverified: {exc}"
+                failed_driver = device_drivers.pop(source_id, None)
+                if failed_driver is not None:
+                    try:
+                        failed_driver.close()
+                    except Exception:
+                        pass
 
     def record(
         tool: str,
@@ -240,19 +379,46 @@ def create_server(
                     device_states[device_id].update(result)
                 elif tool == "psu_measure":
                     device_states[device_id].update(result)
+                elif tool in {"psu_state", "psu_protection", "psu_clear_error"}:
+                    device_states[device_id].update(result)
                 elif tool == "dmm_configure":
                     device_states[device_id].update(result)
-                elif tool == "dmm_read":
+                elif tool in {"dmm_read", "dmm_state"}:
+                    device_states[device_id].update(result)
+                elif tool in {"fgen_configure", "fgen_output", "fgen_state"}:
                     device_states[device_id].update(result)
                 if device_id in device_by_id:
-                    device_by_id[device_id]["connected"] = True
+                    device_by_id[device_id]["connected"] = bool(
+                        result.get("connected", True) if tool == "bench_status" else True
+                    )
                 if device_id in device_states:
-                    device_states[device_id]["connected"] = True
+                    device_states[device_id]["connected"] = bool(
+                        result.get("connected", True) if tool == "bench_status" else True
+                    )
         except SafetyRefusalError as exc:
             duration = (time.perf_counter() - started) * 1000.0
             call_id = store.log_call(run_id, tool, arguments, "refused", None, str(exc), duration, device_id=device_id)
             return {"status": "refused", "call_id": call_id, "device_id": device_id, "reason": str(exc)}
         except Exception as exc:
+            if tool in {"psu_output", "fgen_output"} and arguments.get("enabled"):
+                with source_interlock:
+                    driver = device_drivers.get(device_id)
+                    if driver is not None:
+                        try:
+                            if tool == "fgen_output":
+                                safe_state = driver.set_output(False, int(arguments.get("channel", 1)))
+                            else:
+                                safe_state = driver.set_output(False)
+                            device_states.get(device_id, {}).update(safe_state)
+                        except Exception:
+                            pass
+                    device_states.get(device_id, {}).update({"output_enabled": False})
+            elif tool == "scope_wgen" and arguments.get("enabled"):
+                try:
+                    scope.safe_shutdown()
+                except Exception:
+                    pass
+                shadow_state["wgen"]["enabled"] = False
             duration = (time.perf_counter() - started) * 1000.0
             call_id = store.log_call(run_id, tool, arguments, "error", None, str(exc), duration, device_id=device_id)
             return {"status": "error", "call_id": call_id, "device_id": device_id, "reason": str(exc)}
@@ -272,13 +438,18 @@ def create_server(
     @mcp.tool()
     def bench_status() -> dict[str, Any]:
         """Return selected backend, current run, instrument identity, and safety limits."""
-        return record("bench_status", {}, lambda: {
-            "backend": backend,
-            "run_id": run_id,
-            "identity": scope.identity(),
-            "limits": validator.get_limits(),
-            "state": shadow_state,
-        })
+        def status() -> dict[str, Any]:
+            try:
+                identity = scope.identity()
+                connected, error = True, None
+            except Exception as exc:
+                identity, connected, error = None, False, str(exc)
+            device_by_id[primary_device_id]["connected"] = connected
+            device_by_id[primary_device_id]["error"] = error
+            return {"backend": backend, "run_id": run_id, "identity": identity,
+                    "connected": connected, "error": error,
+                    "limits": validator.get_limits(), "state": shadow_state}
+        return record("bench_status", {}, status)
 
     @mcp.tool()
     def scope_read_state() -> dict[str, Any]:
@@ -365,8 +536,10 @@ def create_server(
         return record("scope_autoscale", {}, operation)
 
     @mcp.tool()
-    def scope_set_timebase(scale_s: float) -> dict[str, Any]:
-        """Set the horizontal time-per-division scale."""
+    def scope_set_timebase(scale_s: Annotated[float, Field(
+        description="Seconds per division; 500 us/div must be passed as 0.0005."
+    )]) -> dict[str, Any]:
+        """Set horizontal time-per-division in seconds (not user-facing units)."""
         def operation() -> dict[str, Any]:
             validator.validate_timebase(scale_s)
             return scope.set_timebase(scale_s)
@@ -420,7 +593,12 @@ def create_server(
         """Configure Gen Out; function must be SIN, SQU, RAMP, or DC, within safety limits."""
         def operation() -> dict[str, Any]:
             validator.validate_wgen(enabled, function, freq_hz, vpp, offset_v)
-            return scope.configure_wgen(enabled, function, freq_hz, vpp, offset_v)
+            with source_interlock:
+                if enabled:
+                    require_no_active_source(primary_device_id)
+                result = scope.configure_wgen(enabled, function, freq_hz, vpp, offset_v)
+                shadow_state["wgen"].update(result)
+                return result
 
         return record(
             "scope_wgen",
@@ -524,13 +702,20 @@ def create_server(
 
     @mcp.tool()
     def bench_devices() -> dict[str, Any]:
-        """List enabled and configured bench instruments with backend and connection state."""
+        """List bench instruments and canonical device IDs: scope, psu, fgen, and dmm."""
         def run() -> dict[str, Any]:
             devices = []
             for config in inventory["devices"]:
                 device_id = str(config["device_id"])
                 with device_locks[device_id]:
                     driver = device_drivers.get(device_id)
+                    try:
+                        identity = driver.identity() if driver is not None else None
+                        connected = bool(config.get("connected", False) or driver is not None)
+                        error = config.get("error")
+                    except Exception as exc:
+                        identity, connected, error = None, False, str(exc)
+                        config["connected"], config["error"] = connected, error
                     devices.append({
                         "device_id": device_id,
                         "type": config["type"],
@@ -538,8 +723,9 @@ def create_server(
                         "visa_resource": config["visa_resource"],
                         "enabled": config["enabled"],
                         "backend": backend,
-                        "connected": bool(config.get("connected", False) or driver is not None),
-                        "identity": driver.identity() if driver is not None else None,
+                        "connected": connected,
+                        "error": error,
+                        "identity": identity,
                         "state": dict(device_states[device_id]),
                     })
             return {"devices": devices}
@@ -547,51 +733,176 @@ def create_server(
 
     @mcp.tool()
     def psu_configure(
-        device_id: Annotated[str, Field(min_length=1)],
-        voltage_v: Annotated[float, Field(ge=0, le=100)],
-        current_limit_a: Annotated[float, Field(ge=0, le=10)],
+        device_id: Annotated[str, Field(min_length=1, description='Canonical ID: "psu"; PSU-001 and E36103B are aliases.')] = "psu",
+        voltage_v: Annotated[float, Field(ge=0, le=100)] = 0.0,
+        current_limit_a: Annotated[float, Field(ge=0, le=10)] = 0.0,
+        ovp_enabled: bool = True, ovp_level_v: float = 12.0, ocp_enabled: bool = True,
     ) -> dict[str, Any]:
-        """Set a PSU voltage and current limit; inventory safety limits are enforced first."""
+        """Configure the PSU (device_id defaults to exact inventory ID "psu"); inventory limits are enforced."""
+        device_id = normalize_device_id(device_id, "psu")
         def run() -> dict[str, Any]:
             limits = device_limits(device_id, "psu")
-            if not math.isfinite(voltage_v) or not limits.get("min_voltage_v", 0) <= voltage_v <= limits["max_voltage_v"]:
-                raise SafetyRefusalError(f"Requested voltage_v={voltage_v}; device safety range is {limits['min_voltage_v']} to {limits['max_voltage_v']} V")
-            if not math.isfinite(current_limit_a) or not limits.get("min_current_limit_a", 0) <= current_limit_a <= limits["max_current_limit_a"]:
-                raise SafetyRefusalError(f"Requested current_limit_a={current_limit_a}; device safety range is {limits['min_current_limit_a']} to {limits['max_current_limit_a']} A")
-            return get_device_driver(device_id, "psu").configure(voltage_v, current_limit_a)
-        args = {"device_id": device_id, "voltage_v": voltage_v, "current_limit_a": current_limit_a}
+            validator.validate_psu(limits, voltage_v, current_limit_a, ovp_level_v)
+            return get_device_driver(device_id, "psu").configure(
+                voltage_v, current_limit_a, ovp_enabled, ovp_level_v, ocp_enabled,
+            )
+        args = {"device_id": device_id, "voltage_v": voltage_v, "current_limit_a": current_limit_a,
+                "ovp_enabled": ovp_enabled, "ovp_level_v": ovp_level_v, "ocp_enabled": ocp_enabled}
         return record("psu_configure", args, run, device_id=device_id)
 
     @mcp.tool()
-    def psu_output(device_id: Annotated[str, Field(min_length=1)], enabled: bool) -> dict[str, Any]:
+    def psu_output(device_id: Annotated[str, Field(min_length=1, description='Canonical device_id: "psu".')] = "psu", enabled: bool = False) -> dict[str, Any]:
         """Enable or disable the output of a configured PSU."""
-        return record("psu_output", {"device_id": device_id, "enabled": enabled},
-                      lambda: get_device_driver(device_id, "psu").set_output(enabled), device_id=device_id)
+        device_id = normalize_device_id(device_id, "psu")
+        def run() -> dict[str, Any]:
+            with source_interlock:
+                if enabled:
+                    driver = get_device_driver(device_id, "psu")
+                    state = driver.read_state()
+                    device_states[device_id].update(state)
+                    limits = device_limits(device_id, "psu")
+                    validator.validate_psu(
+                        limits,
+                        float(state.get("voltage_v", 0.0)),
+                        float(state.get("current_limit_a", 0.0)),
+                        float(state.get("ovp_level_v", 0.0)),
+                    )
+                    if not state.get("ovp_enabled", False):
+                        raise SafetyRefusalError(
+                            "PSU output enable refused: overvoltage protection must be enabled before output can be enabled"
+                        )
+                    require_no_active_source(device_id)
+                else:
+                    driver = get_device_driver(device_id, "psu")
+                result = driver.set_output(enabled)
+                device_states[device_id].update(result)
+                return result
+        return record("psu_output", {"device_id": device_id, "enabled": enabled}, run, device_id=device_id)
 
     @mcp.tool()
-    def psu_measure(device_id: Annotated[str, Field(min_length=1)]) -> dict[str, Any]:
+    def psu_measure(device_id: Annotated[str, Field(min_length=1, description='Canonical device_id: "psu".')] = "psu") -> dict[str, Any]:
         """Read output voltage and current from a configured PSU."""
+        device_id = normalize_device_id(device_id, "psu")
         return record("psu_measure", {"device_id": device_id},
                       lambda: get_device_driver(device_id, "psu").measure(), device_id=device_id)
 
     @mcp.tool()
-    def dmm_configure(device_id: Annotated[str, Field(min_length=1)], function: Literal["DCV", "ACV", "DCI", "RES"]) -> dict[str, Any]:
-        """Configure a DMM for DCV, ACV, DCI, or resistance measurement."""
-        def run() -> dict[str, Any]:
-            limits = device_limits(device_id, "dmm")
-            if function not in limits["allowed_functions"]:
-                raise SafetyRefusalError(f"DMM function {function} is not allowed by this device's safety profile")
-            return get_device_driver(device_id, "dmm").configure(function)
-        return record("dmm_configure", {"device_id": device_id, "function": function}, run, device_id=device_id)
+    def psu_state(device_id: Annotated[str, Field(min_length=1, description='Canonical device_id: "psu".')] = "psu") -> dict[str, Any]:
+        """Read E36103B output, protection, error, and terminal status."""
+        device_id = normalize_device_id(device_id, "psu")
+        return record("psu_state", {"device_id": device_id},
+                      lambda: get_device_driver(device_id, "psu").read_state(), device_id=device_id)
 
     @mcp.tool()
-    def dmm_read(device_id: Annotated[str, Field(min_length=1)]) -> dict[str, Any]:
-        """Read a measurement from the DMM's currently configured function."""
+    def psu_protection(device_id: Annotated[str, Field(min_length=1, description='Canonical device_id: "psu".')] = "psu", ovp_enabled: bool = True,
+                       ovp_level_v: float = 12.0, ocp_enabled: bool = True) -> dict[str, Any]:
+        """Configure overvoltage and overcurrent protection within inventory limits."""
+        device_id = normalize_device_id(device_id, "psu")
         def run() -> dict[str, Any]:
-            result = get_device_driver(device_id, "dmm").read()
+            limits = device_limits(device_id, "psu")
+            validator.validate_psu(limits, float(device_states[device_id].get("voltage_v", 0.0)),
+                                   float(device_states[device_id].get("current_limit_a", 0.0)), ovp_level_v)
+            return get_device_driver(device_id, "psu").configure_protection(ovp_enabled, ovp_level_v, ocp_enabled)
+        return record("psu_protection", {"device_id": device_id, "ovp_enabled": ovp_enabled,
+                      "ovp_level_v": ovp_level_v, "ocp_enabled": ocp_enabled}, run, device_id=device_id)
+
+    @mcp.tool()
+    def psu_clear_error(device_id: Annotated[str, Field(min_length=1, description='Canonical device_id: "psu".')] = "psu") -> dict[str, Any]:
+        """Clear an E36103B protection trip or error latch."""
+        device_id = normalize_device_id(device_id, "psu")
+        return record("psu_clear_error", {"device_id": device_id},
+                      lambda: get_device_driver(device_id, "psu").clear_error(), device_id=device_id)
+
+    @mcp.tool()
+    def fgen_configure(
+        device_id: Annotated[str, Field(min_length=1, description='Canonical ID: "fgen"; FG-001, 33522B, and 33500B are aliases.')] = "fgen",
+        function: Literal["SIN", "SQU", "RAMP", "PULS", "NOIS", "DC"] = "SIN",
+        freq_hz: float = 1000.0, vpp: float = 1.0, offset_v: float = 0.0, load: Literal["INF", "50"] = "INF",
+        channel: Literal[1, 2] = 1, phase_deg: float = 0.0, duty_cycle: float = 50.0,
+    ) -> dict[str, Any]:
+        """Configure the function generator (device_id defaults to exact inventory ID "fgen"); output stays off."""
+        device_id = normalize_device_id(device_id, "fgen")
+        def run() -> dict[str, Any]:
+            limits = device_limits(device_id, "fgen")
+            validator.validate_fgen(limits, function, freq_hz, vpp, offset_v, load, phase_deg, duty_cycle)
+            with source_interlock:
+                result = get_device_driver(device_id, "fgen").configure(
+                    function, freq_hz, vpp, offset_v, load, channel, phase_deg, duty_cycle,
+                )
+                device_states[device_id].update(result)
+                return result
+        return record("fgen_configure", {"device_id": device_id, "function": function, "freq_hz": freq_hz,
+                      "vpp": vpp, "offset_v": offset_v, "load": load, "channel": channel,
+                      "phase_deg": phase_deg, "duty_cycle": duty_cycle}, run, device_id=device_id)
+
+    @mcp.tool()
+    def fgen_output(device_id: Annotated[str, Field(min_length=1, description='Canonical device_id: "fgen".')] = "fgen", enabled: bool = False,
+                    channel: Literal[1, 2] = 1) -> dict[str, Any]:
+        """Enable or disable the 33522B output, subject to source interlocks."""
+        device_id = normalize_device_id(device_id, "fgen")
+        def run() -> dict[str, Any]:
+            with source_interlock:
+                if enabled:
+                    require_no_active_source(device_id)
+                result = get_device_driver(device_id, "fgen").set_output(enabled, channel)
+                device_states[device_id].update(result)
+                return result
+        return record("fgen_output", {"device_id": device_id, "enabled": enabled, "channel": channel}, run, device_id=device_id)
+
+    @mcp.tool()
+    def fgen_state(device_id: Annotated[str, Field(min_length=1, description='Canonical device_id: "fgen".')] = "fgen", channel: Literal[1, 2] = 1) -> dict[str, Any]:
+        """Read the current 33522B function, level, load, and output state."""
+        device_id = normalize_device_id(device_id, "fgen")
+        return record("fgen_state", {"device_id": device_id},
+                      lambda: get_device_driver(device_id, "fgen").read_state(channel), device_id=device_id)
+
+    @mcp.tool()
+    def dmm_configure(
+        device_id: Annotated[str, Field(min_length=1, description='Canonical ID: "dmm"; DMM-001 and 34461A are aliases.')] = "dmm",
+        function: Literal["DCV", "RES"] = "DCV",
+        range_value: str | float = "AUTO", nplc: float = 1.0, auto_zero: bool = True,
+        null_enabled: bool = False, null_offset: float = 0.0,
+        trigger_mode: Literal["AUTO", "SINGLE", "HOLD"] = "AUTO",
+    ) -> dict[str, Any]:
+        """Configure DMM settings (device_id defaults to exact inventory ID "dmm")."""
+        device_id = normalize_device_id(device_id, "dmm")
+        def run() -> dict[str, Any]:
+            limits = device_limits(device_id, "dmm")
+            validator.validate_dmm_settings(limits, function, range_value, nplc, trigger_mode, null_offset)
+            if function == "RES":
+                with source_interlock:
+                    require_sources_off_for_resistance()
+                    return get_device_driver(device_id, "dmm").configure(function, range_value, nplc,
+                        auto_zero, null_enabled, null_offset, trigger_mode)
+            return get_device_driver(device_id, "dmm").configure(function, range_value, nplc,
+                auto_zero, null_enabled, null_offset, trigger_mode)
+        return record("dmm_configure", {"device_id": device_id, "function": function,
+                      "range_value": range_value, "nplc": nplc, "auto_zero": auto_zero,
+                      "null_enabled": null_enabled, "null_offset": null_offset,
+                      "trigger_mode": trigger_mode}, run, device_id=device_id)
+
+    @mcp.tool()
+    def dmm_state(device_id: Annotated[str, Field(min_length=1, description='Canonical device_id: "dmm".')] = "dmm") -> dict[str, Any]:
+        """Read the current 34461A function and measurement settings."""
+        device_id = normalize_device_id(device_id, "dmm")
+        return record("dmm_state", {"device_id": device_id},
+                      lambda: get_device_driver(device_id, "dmm").read_state(), device_id=device_id)
+
+    @mcp.tool()
+    def dmm_read(device_id: Annotated[str, Field(min_length=1, description='Canonical device_id: "dmm".')] = "dmm") -> dict[str, Any]:
+        """Read a measurement from the DMM's currently configured function."""
+        device_id = normalize_device_id(device_id, "dmm")
+        def run() -> dict[str, Any]:
+            driver = get_device_driver(device_id, "dmm")
+            if getattr(driver, "function", None) == "RES":
+                with source_interlock:
+                    require_sources_off_for_resistance()
+                    result = driver.read()
+            else:
+                result = driver.read()
             value = result.get("value")
             limits = device_limits(device_id, "dmm")
-            maximum = limits.get({"DCV": "max_voltage_v", "ACV": "max_voltage_v", "DCI": "max_current_a", "RES": "max_resistance_ohm"}.get(result.get("function"), ""))
+            maximum = limits.get({"DCV": "max_voltage_v", "ACV": "max_voltage_v", "RES": "max_resistance_ohm"}.get(result.get("function"), ""))
             if value is not None and maximum is not None and abs(float(value)) > maximum:
                 raise SafetyRefusalError(f"DMM result {value} exceeds configured safety range")
             return result
@@ -605,7 +916,8 @@ def create_server(
         scope_acquire, scope_default_setup, scope_clear_display, scope_set_horizontal_position,
         scope_set_acquisition_type, scope_set_trigger_sweep, scope_force_trigger, scope_math,
         scope_fft, scope_cursors, scope_setup_slot,
-        bench_devices, psu_configure, psu_output, psu_measure, dmm_configure, dmm_read,
+        bench_devices, psu_configure, psu_output, psu_measure, psu_state, psu_protection, psu_clear_error,
+        fgen_configure, fgen_output, fgen_state, dmm_configure, dmm_read, dmm_state,
         device_drivers,
     )
     return service
@@ -658,40 +970,117 @@ def create_api_proxy_server(api_url: str | None = None) -> Any:
 
     @mcp.tool()
     def bench_devices() -> dict[str, Any]:
-        """Discover configured instruments, active backend, and live connection state."""
+        """Discover instruments and canonical device IDs: scope, psu, fgen, and dmm."""
         return forward("bench_devices", "GET", "/api/v1/devices", {})
 
     @mcp.tool()
-    def psu_configure(device_id: Annotated[str, Field(min_length=1)], voltage_v: float, current_limit_a: float) -> dict[str, Any]:
-        """Set an inventory-configured PSU voltage and current limit."""
+    def psu_configure(device_id: Annotated[str, Field(min_length=1, description='Exact inventory ID "psu"; aliases PSU-001 and E36103B are accepted.')]= "psu",
+                      voltage_v: float = 0.0, current_limit_a: float = 0.0,
+                      ovp_enabled: bool = True, ovp_level_v: float = 12.0,
+                      ocp_enabled: bool = True) -> dict[str, Any]:
+        """Configure the PSU using canonical device_id "psu" (default)."""
+        device_id = normalize_device_id(device_id, "psu")
         encoded_id = quote(device_id, safe="")
         return forward("psu_configure", "POST", f"/api/v1/psu/{encoded_id}/configure", {
             "voltage_v": voltage_v, "current_limit_a": current_limit_a,
+            "ovp_enabled": ovp_enabled, "ovp_level_v": ovp_level_v, "ocp_enabled": ocp_enabled,
         })
 
     @mcp.tool()
-    def psu_output(device_id: Annotated[str, Field(min_length=1)], enabled: bool) -> dict[str, Any]:
+    def psu_output(device_id: Annotated[str, Field(min_length=1, description='Canonical device_id: "psu".')]= "psu", enabled: bool = False) -> dict[str, Any]:
         """Turn a configured PSU output on or off."""
+        device_id = normalize_device_id(device_id, "psu")
         encoded_id = quote(device_id, safe="")
         return forward("psu_output", "POST", f"/api/v1/psu/{encoded_id}/output", {"enabled": enabled})
 
     @mcp.tool()
-    def psu_measure(device_id: Annotated[str, Field(min_length=1)]) -> dict[str, Any]:
+    def psu_measure(device_id: Annotated[str, Field(min_length=1, description='Canonical device_id: "psu".')]= "psu") -> dict[str, Any]:
         """Read measured voltage and current from a configured PSU."""
+        device_id = normalize_device_id(device_id, "psu")
         encoded_id = quote(device_id, safe="")
         return forward("psu_measure", "GET", f"/api/v1/psu/{encoded_id}/measure", {})
 
     @mcp.tool()
-    def dmm_configure(device_id: Annotated[str, Field(min_length=1)], function: Literal["DCV", "ACV", "DCI", "RES"]) -> dict[str, Any]:
-        """Configure a DMM for DCV, ACV, DCI, or resistance measurement."""
+    def psu_state(device_id: Annotated[str, Field(min_length=1, description='Canonical device_id: "psu".')]= "psu") -> dict[str, Any]:
+        """Read supply output, protection and error state."""
+        device_id = normalize_device_id(device_id, "psu")
         encoded_id = quote(device_id, safe="")
-        return forward("dmm_configure", "POST", f"/api/v1/dmm/{encoded_id}/configure", {"function": function})
+        return forward("psu_state", "GET", f"/api/v1/psu/{encoded_id}/state", {})
 
     @mcp.tool()
-    def dmm_read(device_id: Annotated[str, Field(min_length=1)]) -> dict[str, Any]:
+    def psu_protection(device_id: Annotated[str, Field(min_length=1, description='Canonical device_id: "psu".')]= "psu", ovp_enabled: bool = True,
+                       ovp_level_v: float = 12.0, ocp_enabled: bool = True) -> dict[str, Any]:
+        """Configure supply overvoltage and overcurrent protection."""
+        device_id = normalize_device_id(device_id, "psu")
+        encoded_id = quote(device_id, safe="")
+        return forward("psu_protection", "POST", f"/api/v1/psu/{encoded_id}/protection", {
+            "ovp_enabled": ovp_enabled, "ovp_level_v": ovp_level_v, "ocp_enabled": ocp_enabled,
+        })
+
+    @mcp.tool()
+    def psu_clear_error(device_id: Annotated[str, Field(min_length=1, description='Canonical device_id: "psu".')]= "psu") -> dict[str, Any]:
+        """Clear a latched supply protection trip or error."""
+        device_id = normalize_device_id(device_id, "psu")
+        encoded_id = quote(device_id, safe="")
+        return forward("psu_clear_error", "POST", f"/api/v1/psu/{encoded_id}/clear-error", {})
+
+    @mcp.tool()
+    def fgen_configure(
+        device_id: Annotated[str, Field(min_length=1, description='Exact inventory ID "fgen"; aliases FG-001, 33522B, and 33500B are accepted.')]= "fgen",
+        function: Literal["SIN", "SQU", "RAMP", "PULS", "NOIS", "DC"] = "SIN",
+        freq_hz: float = 1000.0, vpp: float = 1.0, offset_v: float = 0.0, load: Literal["INF", "50"] = "INF",
+        channel: Literal[1, 2] = 1, phase_deg: float = 0.0, duty_cycle: float = 50.0,
+    ) -> dict[str, Any]:
+        """Configure the function generator using canonical device_id "fgen" (default)."""
+        device_id = normalize_device_id(device_id, "fgen")
+        encoded_id = quote(device_id, safe="")
+        return forward("fgen_configure", "POST", f"/api/v1/fgen/{encoded_id}/configure", {
+            "function": function, "freq_hz": freq_hz, "vpp": vpp, "offset_v": offset_v, "load": load,
+            "channel": channel, "phase_deg": phase_deg, "duty_cycle": duty_cycle,
+        })
+
+    @mcp.tool()
+    def fgen_output(device_id: Annotated[str, Field(min_length=1, description='Canonical device_id: "fgen".')]= "fgen", enabled: bool = False,
+                    channel: Literal[1, 2] = 1) -> dict[str, Any]:
+        """Enable or disable a configured function generator output."""
+        device_id = normalize_device_id(device_id, "fgen")
+        encoded_id = quote(device_id, safe="")
+        return forward("fgen_output", "POST", f"/api/v1/fgen/{encoded_id}/output", {"enabled": enabled, "channel": channel})
+
+    @mcp.tool()
+    def fgen_state(device_id: Annotated[str, Field(min_length=1, description='Canonical device_id: "fgen".')]= "fgen", channel: Literal[1, 2] = 1) -> dict[str, Any]:
+        """Read current function generator settings and output state."""
+        device_id = normalize_device_id(device_id, "fgen")
+        encoded_id = quote(device_id, safe="")
+        return forward("fgen_state", "GET", f"/api/v1/fgen/{encoded_id}/state", {}, {"channel": channel})
+
+    @mcp.tool()
+    def dmm_configure(device_id: Annotated[str, Field(min_length=1, description='Exact inventory ID "dmm"; aliases DMM-001 and 34461A are accepted.')]= "dmm",
+                      function: Literal["DCV", "RES"] = "DCV",
+                      range_value: str | float = "AUTO", nplc: float = 1.0, auto_zero: bool = True,
+                      null_enabled: bool = False, null_offset: float = 0.0,
+                      trigger_mode: Literal["AUTO", "SINGLE", "HOLD"] = "AUTO") -> dict[str, Any]:
+        """Configure DMM settings using canonical device_id "dmm" (default)."""
+        device_id = normalize_device_id(device_id, "dmm")
+        encoded_id = quote(device_id, safe="")
+        return forward("dmm_configure", "POST", f"/api/v1/dmm/{encoded_id}/configure", {
+            "function": function, "range_value": range_value, "nplc": nplc, "auto_zero": auto_zero,
+            "null_enabled": null_enabled, "null_offset": null_offset, "trigger_mode": trigger_mode,
+        })
+
+    @mcp.tool()
+    def dmm_read(device_id: Annotated[str, Field(min_length=1, description='Canonical device_id: "dmm".')]= "dmm") -> dict[str, Any]:
         """Read the currently configured DMM measurement."""
+        device_id = normalize_device_id(device_id, "dmm")
         encoded_id = quote(device_id, safe="")
         return forward("dmm_read", "GET", f"/api/v1/dmm/{encoded_id}/read", {})
+
+    @mcp.tool()
+    def dmm_state(device_id: Annotated[str, Field(min_length=1, description='Canonical device_id: "dmm".')]= "dmm") -> dict[str, Any]:
+        """Read current 34461A measurement configuration."""
+        device_id = normalize_device_id(device_id, "dmm")
+        encoded_id = quote(device_id, safe="")
+        return forward("dmm_state", "GET", f"/api/v1/dmm/{encoded_id}/state", {})
 
     @mcp.tool()
     def scope_measure(channel: Channel, quantity: MeasurementQuantity) -> dict[str, Any]:

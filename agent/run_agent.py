@@ -20,20 +20,29 @@ from agent.config import load_project_env
 load_project_env()
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-MAX_TOOL_CALLS = 10
-MAX_CONSECUTIVE_REFUSALS = 3
+# A coordinated bench change can require discovery plus separate configure,
+# output, readback, and scope acquisition calls across four independent devices.
+MAX_TOOL_CALLS = 20
 EXPECTED_TOOLS = {
     "bench_status", "scope_read_state", "scope_measure", "scope_clear_measurements", "scope_screenshot", "scope_waveform", "log_note",
     "scope_autoscale", "scope_set_timebase", "scope_set_channel", "scope_set_trigger", "scope_wgen", "scope_acquire",
     "scope_default_setup", "scope_clear_display", "scope_set_horizontal_position",
     "scope_set_acquisition_type", "scope_set_trigger_sweep", "scope_force_trigger", "scope_math",
     "scope_fft", "scope_cursors", "scope_setup_slot", "bench_devices",
-    "psu_configure", "psu_output", "psu_measure", "dmm_configure", "dmm_read",
+    "psu_configure", "psu_output", "psu_measure", "psu_state", "psu_protection", "psu_clear_error",
+    "fgen_configure", "fgen_output", "fgen_state", "dmm_configure", "dmm_read", "dmm_state",
 }
 
 SYSTEM_PROMPT = """You are an electronics bench characterization agent.
-Use the supplied session bench_status result as your initial instrument and
-safety check; call bench_status only when the user explicitly asks to refresh it.
+Use the supplied session bench_status result as your initial scope and safety
+check. When a request involves multiple instruments, discover them with
+bench_devices, then coordinate the scope, PSU, function generator, and DMM in
+the same turn. Check each relevant device's connection/state before control,
+use these exact inventory device_id values: "scope", "psu", "fgen", and
+"dmm". Always pass "psu", "fgen", or "dmm" to their respective tools; omit
+the ID only when the schema default is intended. Legacy aliases are normalized
+by the broker, but prefer canonical IDs. Report offline devices as unavailable
+while continuing with reachable devices.
 Capture a screenshot as evidence. In the final response, cite EVERY tool call
 made during the current user request, including action confirmations such as scope_wgen and
 scope_set_timebase. Put [call_id: N] beside each associated result/action. Never
@@ -45,11 +54,48 @@ and distinguish measurements from observations. Do not enable Gen Out unless the
 user explicitly asks for generated output. Batch independent read-only measurements
 and screenshot requests in the same tool-call turn. For characterization, request
 frequency, vpp, vrms, and mean together. Avoid repeated measurements unless asked.
-Discover instruments with bench_devices before calling PSU or DMM tools. Use their
-device_id exactly as returned; never assume a configured PSU output is safe to enable.
-Control enums: function is SIN, SQU, RAMP, or DC; coupling is DC or AC; slope is
+Discover instruments with bench_devices before calling PSU, DMM, or function
+generator tools. Use their device_id exactly as returned; never assume a
+configured source output is safe to enable. For requested source changes,
+first disable any conflicting active source, confirm it is off, then configure
+and enable the requested source. Before dispatching a batch, check that the
+requested final states are mutually compatible. DMM RES and any enabled source
+cannot coexist. If a request asks for both DMM RES and source output ON, treat
+RES as the priority final state: configure the source with its output OFF,
+disable and verify every active source, configure RES, and report the requested
+source ON as refused because the final states conflict. Do not briefly enable
+a source and then turn it off to satisfy this combination. If a source is
+unreachable or its OFF state cannot be verified, do not configure RES or enable
+another source; report the interlock refusal. A refused setting does not imply
+that a previously active output was disabled: explicitly call the appropriate
+output tool with enabled=false when needed for a safe requested transition, and
+report that action with its call ID. Out-of-range settings must remain refused;
+do not substitute a nearby value without the user's instruction. Resistance
+mode requires every source to be off and verified; do not attempt it while any
+source is active or unreachable. Once an output enable is refused because DMM
+RES is active, do not retry on the same or another channel; report the refusal
+once and continue with independent requested work. A safety refusal is not a
+tool failure: report it and continue to the final response with citations for
+all executed calls.
+Only call scope_default_setup or scope_setup_slot when the user explicitly
+requests a default/factory setup or saving/recalling a setup slot. Do not use
+these tools as generic recovery after a successful scope configuration.
+Use scope_measure, scope_waveform, dmm_read, and psu_measure for data. Do not
+call scope_acquire to obtain readings; call it only when the user explicitly
+requests a RUN, STOP, or SINGLE acquisition state, and never repeat it in one
+turn.
+For scope_measure pass only channel and quantity. For scope_set_trigger pass
+only channel, level_v, and optional slope/sweep. Never copy schema fragments,
+anyOf/oneOf/allOf, or fields from another scope tool into a call. When a tool
+returns an error, stop and report it; do not clear or re-query an unrelated
+PSU and do not retry unchanged arguments.
+Control enums: function is SIN, SQU, RAMP, PULS, NOIS, or DC; DMM functions are DCV and RES;
+coupling is DC or AC; slope is
 POS, NEG, or EITH. Acquisition types are NORM, PEAK, AVER, or HRES; trigger
-sweep is AUTO or NORM; math operations are ADD, SUBT, or MULT. Before finalizing,
+sweep is AUTO or NORM; math operations are ADD, SUBT, or MULT. Scope timebase
+arguments are seconds per division: convert units exactly (500 us/div = 0.0005,
+500 ms/div = 0.5, 1 ms/div = 0.001). After a successful setting, do not repeat
+the identical write; report the confirmed value. Before finalizing,
 check that every executed call ID appears in the final response as [call_id: N].
 If any are missing, add a compact footer in this form: Executed calls:
 [call_id: N] [call_id: N]."""
@@ -122,6 +168,95 @@ def _as_dict(value: Any) -> dict[str, Any]:
     return dict(value)
 
 
+def _sanitize_tool_schema(schema: Any) -> dict[str, Any]:
+    """Keep LLM parameter schemas to plain JSON Schema objects and primitives."""
+    if not isinstance(schema, dict):
+        return {"type": "object", "properties": {}, "additionalProperties": False}
+    definitions = schema.get("$defs", schema.get("definitions", {}))
+
+    def resolve_ref(ref: str) -> Any:
+        key = ref.rsplit("/", 1)[-1]
+        return definitions.get(key, {}) if isinstance(definitions, dict) else {}
+
+    def clean(node: Any, resolving: frozenset[str] = frozenset()) -> dict[str, Any]:
+        if not isinstance(node, dict):
+            return {}
+        if isinstance(node.get("$ref"), str):
+            ref = node["$ref"]
+            if ref in resolving:
+                return {}
+            return clean(resolve_ref(ref), resolving | {ref})
+
+        variants = node.get("anyOf", node.get("oneOf"))
+        if isinstance(variants, list):
+            alternatives = [clean(item, resolving) for item in variants]
+            alternatives = [item for item in alternatives if item.get("type") != "null"]
+            if not alternatives:
+                alternatives = [{"type": "string"}]
+            first = alternatives[0]
+            if len(alternatives) > 1 and all(item.get("type") == first.get("type") for item in alternatives):
+                enums = [value for item in alternatives for value in item.get("enum", [])]
+                if enums:
+                    first = {**first, "enum": list(dict.fromkeys(enums))}
+            base = {key: value for key, value in node.items() if key not in {"anyOf", "oneOf"}}
+            return {**clean(base, resolving), **first}
+
+        if isinstance(node.get("allOf"), list):
+            merged: dict[str, Any] = {}
+            for item in node["allOf"]:
+                merged.update(clean(item, resolving))
+            merged.update(clean({key: value for key, value in node.items() if key != "allOf"}, resolving))
+            return merged
+
+        allowed = {
+            "type", "description", "default", "enum", "minimum", "maximum",
+            "exclusiveMinimum", "exclusiveMaximum", "minLength", "maxLength",
+            "pattern", "format", "items", "properties", "required", "additionalProperties",
+        }
+        if "const" in node:
+            result = {"enum": [node["const"]]}
+        else:
+            result = {key: value for key, value in node.items() if key in allowed and key not in {"properties", "items"}}
+        if isinstance(node.get("properties"), dict):
+            result["properties"] = {key: clean(value, resolving) for key, value in node["properties"].items()}
+        if isinstance(node.get("items"), dict):
+            result["items"] = clean(node["items"], resolving)
+        if result.get("type") == "object" or "properties" in result:
+            result["type"] = "object"
+            result["additionalProperties"] = False
+        return result
+
+    root = clean(schema)
+    root.setdefault("type", "object")
+    root.setdefault("properties", {})
+    root["additionalProperties"] = False
+    return root
+
+
+_TOOL_ARGUMENT_SHAPES: dict[str, tuple[set[str], set[str]]] = {
+    "scope_measure": ({"channel", "quantity"}, {"channel", "quantity"}),
+    "scope_set_trigger": ({"channel", "level_v", "slope", "sweep"}, {"channel", "level_v"}),
+}
+
+
+def validate_tool_argument_shape(name: str, arguments: Any) -> str | None:
+    """Reject mixed or incomplete scope tool arguments before they reach MCP."""
+    if not isinstance(arguments, dict):
+        return "Tool arguments must be a JSON object."
+    shape = _TOOL_ARGUMENT_SHAPES.get(name)
+    if shape is None:
+        return None
+    allowed, required = shape
+    unexpected = sorted(set(arguments) - allowed)
+    missing = sorted(required - set(arguments))
+    details = []
+    if unexpected:
+        details.append(f"unexpected argument(s): {', '.join(unexpected)}")
+    if missing:
+        details.append(f"missing required argument(s): {', '.join(missing)}")
+    return f"Invalid {name} arguments ({'; '.join(details)}). Expected only: {', '.join(sorted(allowed))}." if details else None
+
+
 def mcp_tool_to_openai(tool: Any) -> dict[str, Any]:
     """Convert an MCP Tool's input schema to Chat Completions function format."""
     item = _as_dict(tool)
@@ -130,7 +265,9 @@ def mcp_tool_to_openai(tool: Any) -> dict[str, Any]:
         "function": {
             "name": item.get("name", getattr(tool, "name", None)),
             "description": item.get("description", getattr(tool, "description", "")) or "",
-            "parameters": item.get("inputSchema", item.get("input_schema", {})),
+            "parameters": _sanitize_tool_schema(
+                item.get("inputSchema", item.get("input_schema", item.get("parameters", {})))
+            ),
         },
     }
 
@@ -171,15 +308,25 @@ def _tool_result_payload(result: Any) -> Any:
     if structured is None:
         structured = getattr(result, "structured_content", None)
     if structured is not None:
-        return structured
+        if isinstance(structured, dict):
+            return structured
+        return {"status": "error", "reason": f"MCP tool returned non-object structured content: {structured!r}"}
     content = getattr(result, "content", [])
     texts = [getattr(block, "text", "") for block in content if getattr(block, "text", None)]
-    if len(texts) == 1:
+    combined = "\n".join(texts).strip()
+    if combined:
         try:
-            return json.loads(texts[0])
+            decoded = json.loads(combined)
         except json.JSONDecodeError:
-            return texts[0]
-    return texts
+            decoded = None
+        if isinstance(decoded, dict):
+            return decoded
+        if decoded is not None:
+            return {"status": "error", "reason": f"MCP tool returned non-object JSON: {decoded!r}"}
+        return {"status": "error", "reason": combined}
+    if getattr(result, "isError", getattr(result, "is_error", False)):
+        return {"status": "error", "reason": "MCP tool reported an error without diagnostic text."}
+    return {"status": "error", "reason": "MCP tool returned no structured content or text."}
 
 
 def _tool_call_id(payload: Any) -> int | None:
@@ -232,7 +379,7 @@ async def run_agent(
                 print("TOOL: bench_status", flush=True)
                 messages.append({"role": "system", "content": "Session bench_status result (already executed): " + json.dumps(status_payload, ensure_ascii=False, default=str)})
                 messages.append({"role": "user", "content": task})
-                consecutive_refusals = 0
+                scope_acquire_attempted = False
 
                 while True:
                     completion = await create_chat_completion_with_retry(
@@ -257,6 +404,7 @@ async def run_agent(
                     parallel = _safe_read_batch(calls)
 
                     async def dispatch(tool_call: Any) -> tuple[Any, Any, str, dict[str, Any]]:
+                        nonlocal scope_acquire_attempted
                         name = tool_call.function.name
                         try:
                             arguments = json.loads(tool_call.function.arguments or "{}")
@@ -264,6 +412,14 @@ async def run_agent(
                             return tool_call, {"status": "error", "reason": f"Invalid tool arguments: {exc}"}, name, {}
                         if name not in EXPECTED_TOOLS:
                             return tool_call, {"status": "error", "reason": "Tool is not registered."}, name, arguments
+                        shape_error = validate_tool_argument_shape(name, arguments)
+                        if shape_error:
+                            return tool_call, {"status": "error", "reason": shape_error}, name, arguments
+                        if name == "scope_acquire":
+                            if scope_acquire_attempted:
+                                return tool_call, {"status": "refused", "reason":
+                                    "scope_acquire was already called in this turn; use scope_measure or instrument state tools to read values."}, name, arguments
+                            scope_acquire_attempted = True
                         result = await session.call_tool(name, arguments)
                         return tool_call, _tool_result_payload(result), name, arguments
 
@@ -271,16 +427,11 @@ async def run_agent(
                         dispatched = await asyncio.gather(*(dispatch(call) for call in calls))
                     else:
                         dispatched = []
-                        batch_refusals = consecutive_refusals
                         for call in calls:
                             dispatched.append(await dispatch(call))
                             payload = dispatched[-1][1]
-                            if isinstance(payload, dict) and payload.get("status") == "refused":
-                                batch_refusals += 1
-                                if batch_refusals >= MAX_CONSECUTIVE_REFUSALS:
-                                    break
-                            else:
-                                batch_refusals = 0
+                            if isinstance(payload, dict) and payload.get("status") == "error":
+                                break
 
                     for tool_call, payload, name, arguments in dispatched:
                         if len(tool_names) >= MAX_TOOL_CALLS:
@@ -296,13 +447,9 @@ async def run_agent(
                             "tool_call_id": tool_call.id,
                             "content": json.dumps(compact_tool_payload(name, payload), ensure_ascii=False, default=str),
                         })
-                        if isinstance(payload, dict) and payload.get("status") == "refused":
-                            consecutive_refusals += 1
-                            if consecutive_refusals >= MAX_CONSECUTIVE_REFUSALS:
-                                stop_reason = "Aborted after consecutive safety refusals."
-                                break
-                        elif not parallel:
-                            consecutive_refusals = 0
+                        if isinstance(payload, dict) and payload.get("status") == "error":
+                            stop_reason = f"Stopped after {name} failed: {payload.get('reason', 'unspecified tool error')}. No automatic recovery was attempted."
+                            break
                     if stop_reason:
                         cited = sorted(executed_call_ids)
                         citation = f" [call_id: {cited[-1]}]" if cited else ""

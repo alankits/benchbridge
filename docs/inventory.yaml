@@ -15,10 +15,17 @@ devices:
     enabled: true
     safety:
       profile: psu
+  - device_id: fgen
+    type: fgen
+    model: Keysight 33522B
+    visa_resource: TCPIP::192.168.50.23::INSTR
+    enabled: true
+    safety:
+      profile: fgen
   - device_id: dmm
     type: dmm
     model: Keysight 34461A
-    visa_resource: TCPIP::192.168.50.23::INSTR
+    visa_resource: TCPIP::192.168.50.24::INSTR
     enabled: true
     safety:
       profile: dmm

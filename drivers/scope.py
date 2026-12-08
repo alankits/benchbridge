@@ -2,6 +2,8 @@
 
 from pathlib import Path
 import logging
+import math
+import re
 from typing import Any
 
 import numpy as np
@@ -17,13 +19,18 @@ class ScopeDriver:
         try:
             self.inst: Any = self.rm.open_resource(resource)
         except Exception as exc:
-            try:
-                self.rm.close()
-            except Exception:
-                logging.exception("Failed to close VISA manager after scope connection failure")
+            # ResourceManager is shared by PyVISA across drivers; this device's
+            # failed open must not tear down other instruments' sessions.
             raise ConnectionError(f"Could not open DSOX1204G VISA resource {resource!r}: {exc}") from exc
-        self.inst.timeout = 20000
-        self.inst.chunk_size = 1024 * 1024
+        try:
+            self.inst.timeout = 20000
+            self.inst.chunk_size = 1024 * 1024
+        except Exception as exc:
+            try:
+                self.inst.close()
+            except Exception:
+                pass
+            raise ConnectionError(f"Could not configure DSOX1204G VISA session {resource!r}: {exc}") from exc
         self._closed = False
         self._acquisition_state = "RUN"
         self._setup_slots: set[int] = set()
@@ -39,16 +46,17 @@ class ScopeDriver:
 
     def drain_errors(self) -> list[str]:
         errors: list[str] = []
-        while True:
+        for _ in range(50):
             error = str(self.inst.query(":SYST:ERR?")).strip()
             if error.startswith(("+0", "0,")):
                 return errors
             errors.append(error)
+        raise RuntimeError("Scope error queue did not drain after 50 entries: " + "; ".join(errors))
 
     def _assert_no_errors(self) -> None:
         errors = self.drain_errors()
         if errors:
-            logging.warning("Scope SCPI error queue: %s", errors)
+            raise RuntimeError("Scope SCPI error queue: " + "; ".join(errors))
 
     def measure(self, channel: int, quantity: str) -> dict[str, int | str | float | None]:
         if channel not in range(1, 5):
@@ -72,7 +80,7 @@ class ScopeDriver:
         command, unit = commands[q]
         value = float(self.inst.query(command))
         self._assert_no_errors()
-        if value >= 1e30:
+        if value >= 1e30 or not math.isfinite(value):
             value = None
         return {"channel": channel, "quantity": q, "value": value, "unit": unit}
 
@@ -419,9 +427,12 @@ class ScopeDriver:
         if sweep is not None:
             self.inst.write(f":TRIG:SWE {sweep.upper()}")
         source = str(self.inst.query(":TRIG:EDGE:SOUR?")).strip().upper()
+        channel_match = re.fullmatch(r"(?:CHAN(?:NEL)?\s*)?([1-4])", source)
+        if channel_match is None:
+            raise RuntimeError(f"Unexpected scope trigger source readback: {source!r}")
         result = {
             "mode": str(self.inst.query(":TRIG:MODE?")).strip().upper(),
-            "channel": int(source.replace("CHAN", "")),
+            "channel": int(channel_match.group(1)),
             "slope": str(self.inst.query(":TRIG:EDGE:SLOP?")).strip().upper(),
             "level_v": float(self.inst.query(f":TRIG:EDGE:LEV? CHAN{channel}")),
             "sweep": str(self.inst.query(":TRIG:SWE?")).strip().upper(),
@@ -460,11 +471,16 @@ class ScopeDriver:
         """Turn off Gen Out and verify the output state before closing."""
         if self._closed:
             return
-        self.inst.write(":WGEN:OUTP 0")
-        output_state = str(self.inst.query(":WGEN:OUTP?")).strip()
-        self._assert_no_errors()
-        if output_state not in {"0", "OFF"}:
-            raise RuntimeError(f"Waveform generator failed to turn off (state={output_state!r})")
+        try:
+            self.inst.write(":WGEN:OUTP 0")
+            output_state = str(self.inst.query(":WGEN:OUTP?")).strip().upper()
+            self._assert_no_errors()
+            if output_state not in {"0", "OFF"}:
+                raise RuntimeError(f"Waveform generator failed to turn off (state={output_state!r})")
+        except Exception:
+            # The VISA session can be invalidated by a cable pull or an
+            # already-completed teardown. There is no live session to command.
+            logging.warning("Scope safe shutdown could not reach the VISA session", exc_info=True)
 
     def close(self, safe: bool = True) -> None:
         if self._closed:
@@ -474,5 +490,7 @@ class ScopeDriver:
                 self.safe_shutdown()
         finally:
             self._closed = True
-            self.inst.close()
-            self.rm.close()
+            try:
+                self.inst.close()
+            except Exception:
+                logging.debug("Scope VISA session was already closed or unavailable", exc_info=True)

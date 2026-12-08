@@ -12,38 +12,128 @@ class PowerSupplyDriver:
         try:
             self.inst: Any = self.rm.open_resource(resource)
         except Exception as exc:
+            raise ConnectionError(f"Could not open PSU VISA resource {resource!r}: {exc}") from exc
+        try:
+            self.inst.timeout = 10000
+        except Exception as exc:
             try:
-                self.rm.close()
+                self.inst.close()
             except Exception:
                 pass
-            raise ConnectionError(f"Could not open PSU VISA resource {resource!r}: {exc}") from exc
-        self.inst.timeout = 10000
+            raise ConnectionError(f"Could not configure PSU VISA session {resource!r}: {exc}") from exc
         self._closed = False
+        self.settings: dict[str, Any] = {"ovp_enabled": True, "ovp_level_v": 12.0, "ocp_enabled": True}
+        try:
+            self.inst.write(":OUTP OFF")
+            self._assert_no_errors()
+        except Exception as exc:
+            try:
+                self.inst.write(":OUTP OFF")
+            except Exception:
+                pass
+            try:
+                self.inst.close()
+            except Exception:
+                pass
+            raise ConnectionError(f"Could not initialize PSU safely at {resource!r}: {exc}") from exc
 
     def identity(self) -> str:
         return str(self.inst.query("*IDN?")).strip()
 
-    def configure(self, voltage_v: float, current_limit_a: float) -> dict[str, Any]:
-        self.inst.write(f":SOUR:VOLT {float(voltage_v):.9g}")
-        self.inst.write(f":SOUR:CURR {float(current_limit_a):.9g}")
-        return {"voltage_v": float(voltage_v), "current_limit_a": float(current_limit_a)}
+    def _assert_no_errors(self) -> None:
+        errors = self.drain_errors()
+        if errors:
+            raise RuntimeError("PSU SCPI error: " + "; ".join(errors))
+
+    def drain_errors(self) -> list[str]:
+        errors: list[str] = []
+        for _ in range(20):
+            reply = str(self.inst.query(":SYST:ERR?")).strip()
+            if reply.startswith(("+0", "0,")):
+                return errors
+            errors.append(reply)
+        raise RuntimeError("PSU error queue did not drain after 20 entries")
+
+    def configure(self, voltage_v: float, current_limit_a: float, ovp_enabled: bool = True,
+                  ovp_level_v: float = 12.0, ocp_enabled: bool = True) -> dict[str, Any]:
+        try:
+            self.inst.write(":OUTP OFF")
+            self.inst.write(f":SOUR:VOLT {float(voltage_v):.9g}")
+            self.inst.write(f":SOUR:CURR {float(current_limit_a):.9g}")
+            self.inst.write(f":VOLT:PROT {float(ovp_level_v):.9g}")
+            self.inst.write(f":VOLT:PROT:STAT {'ON' if ovp_enabled else 'OFF'}")
+            self.inst.write(f":CURR:PROT:STAT {'ON' if ocp_enabled else 'OFF'}")
+            self._assert_no_errors()
+            self.settings = {"ovp_enabled": bool(ovp_enabled), "ovp_level_v": float(ovp_level_v),
+                             "ocp_enabled": bool(ocp_enabled)}
+            return {"voltage_v": float(self.inst.query(":SOUR:VOLT?")),
+                    "current_limit_a": float(self.inst.query(":SOUR:CURR?")),
+                    "output_enabled": False, **self.settings}
+        except Exception:
+            try:
+                self.inst.write(":OUTP OFF")
+            finally:
+                raise
 
     def set_output(self, enabled: bool) -> dict[str, Any]:
         self.inst.write(":OUTP ON" if enabled else ":OUTP OFF")
-        return {"output_enabled": bool(enabled)}
+        state = str(self.inst.query(":OUTP?")).strip().upper() in {"1", "ON"}
+        self._assert_no_errors()
+        if state != bool(enabled):
+            raise RuntimeError(f"PSU output state mismatch: requested {enabled}, read {state}")
+        return {"output_enabled": state}
 
     def measure(self) -> dict[str, float]:
-        return {
+        result = {
             "measured_voltage_v": float(self.inst.query(":MEAS:VOLT?")),
             "measured_current_a": float(self.inst.query(":MEAS:CURR?")),
         }
+        self._assert_no_errors()
+        result["power_w"] = result["measured_voltage_v"] * result["measured_current_a"]
+        result["regulation"] = "CC" if result["measured_current_a"] >= float(self.inst.query(":SOUR:CURR?")) * 0.99 else "CV"
+        self._assert_no_errors()
+        return result
+
+    def read_state(self) -> dict[str, Any]:
+        error = str(self.inst.query(":SYST:ERR?")).strip()
+        result = {"voltage_v": float(self.inst.query(":SOUR:VOLT?")),
+                  "current_limit_a": float(self.inst.query(":SOUR:CURR?")),
+                  "output_enabled": str(self.inst.query(":OUTP?")).strip().upper() in {"1", "ON"},
+                  "ovp_level_v": float(self.inst.query(":VOLT:PROT?")),
+                  "ovp_enabled": str(self.inst.query(":VOLT:PROT:STAT?")).strip().upper() in {"1", "ON"},
+                  "ocp_enabled": str(self.inst.query(":CURR:PROT:STAT?")).strip().upper() in {"1", "ON"},
+                  "error": error, "error_active": not error.startswith(("+0", "0,")),
+                  "terminal": "FRONT", "remote": False, "locked": False}
+        self._assert_no_errors()
+        self.settings = {key: result[key] for key in ("ovp_enabled", "ovp_level_v", "ocp_enabled")}
+        return result
+
+    def configure_protection(self, ovp_enabled: bool, ovp_level_v: float, ocp_enabled: bool) -> dict[str, Any]:
+        self.inst.write(f":VOLT:PROT {float(ovp_level_v):.9g}")
+        self.inst.write(f":VOLT:PROT:STAT {'ON' if ovp_enabled else 'OFF'}")
+        self.inst.write(f":CURR:PROT:STAT {'ON' if ocp_enabled else 'OFF'}")
+        self._assert_no_errors()
+        self.settings.update({"ovp_enabled": bool(ovp_enabled), "ovp_level_v": float(ovp_level_v),
+                              "ocp_enabled": bool(ocp_enabled)})
+        return dict(self.settings)
+
+    def clear_error(self) -> dict[str, Any]:
+        self.inst.write(":OUTP:PROT:CLE")
+        self._assert_no_errors()
+        return {"error": "+0,No error", "error_active": False}
 
     def close(self) -> None:
         if self._closed:
             return
         try:
-            self.inst.write(":OUTP OFF")
+            try:
+                self.inst.write(":OUTP OFF")
+                self._assert_no_errors()
+            except Exception:
+                pass
         finally:
-            self.inst.close()
-            self.rm.close()
             self._closed = True
+            try:
+                self.inst.close()
+            except Exception:
+                pass

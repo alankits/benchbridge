@@ -315,18 +315,8 @@ function App() {
         </div>
       </header>
 
-      <div className="workspace">
-        {selectedDevice?.type === 'oscilloscope' ? <ScopeControls state={scopeState} mutate={mutateScope} pending={localPending || debouncePending} measurements={activeMeasurements} onAddMeasurement={addMeasurement} onClearMeasurements={clearMeasurements} /> :
-          <aside className="controls-sidebar auxiliary-sidebar">
-            <section className="panel-shell auxiliary-overview">
-              <div className="eyebrow">Selected instrument</div><h2>{selectedDevice?.model ?? 'No device selected'}</h2>
-              <code>{selectedDevice?.device_id ?? '—'}</code>
-              <div className="aux-overview-row"><span>Type</span><b>{selectedDevice?.type?.toUpperCase() ?? '—'}</b></div>
-              <div className="aux-overview-row"><span>Backend</span><b>{selectedDevice?.backend ?? '—'}</b></div>
-              <div className="aux-overview-row"><span>Connection</span><b className={selectedDevice?.connected ? 'text-emerald-300' : 'text-rose-300'}>{selectedDevice?.connected ? 'ONLINE' : 'OFFLINE'}</b></div>
-              {selectedDevice?.safety && <div className="aux-safety"><div className="eyebrow">Safety profile</div>{Object.entries(selectedDevice.safety).map(([key, value]) => <div key={key}><span>{key.replace(/_/g, ' ')}</span><b>{String(value)}</b></div>)}</div>}
-            </section>
-          </aside>}
+      <div className={`workspace ${selectedDevice?.type !== 'oscilloscope' ? 'auxiliary-workspace' : ''}`}>
+        {selectedDevice?.type === 'oscilloscope' && <ScopeControls state={scopeState} mutate={mutateScope} pending={localPending || debouncePending} measurements={activeMeasurements} onAddMeasurement={addMeasurement} onClearMeasurements={clearMeasurements} />}
 
         <div className="instrument-main">
           {selectedDevice?.type === 'oscilloscope' ? <>
