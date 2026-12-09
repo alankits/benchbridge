@@ -100,6 +100,14 @@ Safety is enforced by the server, not by the prompt. A request outside the limit
 - The PSU output can only be enabled while its overvoltage protection is on.
 - Only one source output may be on at a time: `bench.allow_simultaneous_sources` is `false`, so enabling a second source is refused until the active one is turned off. The check reads every other source's live state and refuses if any state cannot be read.
 
+**Stopping everything**
+
+- **ALL OFF** (red button in the portal header, `POST /api/v1/bench/all_off`, or the `all_off` tool) turns the PSU, FGEN CH1 and CH2 and the scope Gen Out off and verifies each. In BenchChat, "turn everything off" or "emergency stop" does the same.
+- **Watchdog.** `web/start.sh` also runs `safety/watchdog.py` as its own process. If the API stops answering `/api/health` for 2.5 s (crash or hang), the watchdog connects to the instruments itself and switches every source output off (tested on the bench: about 3 s). It does the same when the bench is stopped. It uses the raw SCPI socket (port 5025) first, because the E36103B accepts only one VXI-11 link and a hung server may still hold it.
+- **Refusal cap.** After 3 safety refusals in one chat turn, the agent stops calling tools and reports.
+
+**DMM run/stop.** Continuous DMM readings (one per second) run in the backend, so the portal's **RUN / STOP** button and BenchChat ("start/stop running the DMM", tool `dmm_run`) control the same switch. Scope Run/Stop from chat needs the scope named, so a DMM request never stops the scope.
+
 When the portal refuses an action because of an interlock, the message has a one-click remedy next to it: **Switch DMM to DCV**, **Turn OVP on**, or **Turn all source outputs off**. The **Issues & Interlocks** panel shows the active rules and any conflicts.
 
 **Audit.** Every call — from the portal, the chat agent, or OpenCode — is stored in `data/bench.db` with its arguments, result or refusal reason, duration, device, and source. Measurements and screenshots (with a SHA-256 hash) are stored with the call that produced them. The **Audit Log** drawer in the portal shows the recent calls.

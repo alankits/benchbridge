@@ -5,6 +5,7 @@ import {
   Activity, ArrowUpRight, Bot, Check, ChevronDown, CircleHelp,
   LoaderCircle, LogOut, MessageSquareText,
   RotateCcw, Send, ShieldCheck, TerminalSquare,
+  OctagonX,
 } from 'lucide-react'
 import ScopeControls, { measurementLabel, type ActiveMeasurement } from './instrument/ScopeControls'
 import ScopeDisplay from './instrument/ScopeDisplay'
@@ -235,6 +236,22 @@ function App({ session, onLogout }: { session: Session; onLogout: () => void }) 
     }
   }
 
+  const [allOffBusy, setAllOffBusy] = useState(false)
+  const allOff = async () => {
+    setAllOffBusy(true)
+    try {
+      const response = await fetch('/api/v1/bench/all_off', { method: 'POST' })
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}))
+        window.alert(`ALL OFF failed: ${body.detail ?? response.statusText}. Turn the outputs off at the instruments.`)
+      }
+    } catch {
+      window.alert('ALL OFF could not reach the bench server. Turn the outputs off at the instruments.')
+    } finally {
+      setAllOffBusy(false)
+    }
+  }
+
   const sendMessage = async (value = draft) => {
     const message = value.trim()
     if (!message || busy) return
@@ -309,6 +326,7 @@ function App({ session, onLogout }: { session: Session; onLogout: () => void }) 
         </div>
         <div className="header-actions flex items-center gap-2.5 sm:gap-3">
           <div className="model-badge"><Bot size={13} /><span>{status?.model ?? '—'}</span></div>
+          <button className="reset-button all-off-button" disabled={allOffBusy} onClick={() => void allOff()} title="Turn every source output off: PSU, function generator CH1 and CH2, scope Gen Out"><OctagonX size={14} /><span>{allOffBusy ? 'Turning off…' : 'ALL OFF'}</span></button>
           <button className="reset-button" onClick={() => void resetChat()} title="Reset chat"><RotateCcw size={14} /><span className="hidden sm:inline">Reset chat</span></button>
           <div className="header-segmented">
             <button className={drawer === 'chat' ? 'active' : ''} onClick={() => setDrawer(drawer === 'chat' ? null : 'chat')}><MessageSquareText size={13} /> Bench Chat</button>

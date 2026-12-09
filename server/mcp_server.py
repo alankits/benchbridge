@@ -37,6 +37,7 @@ EXPECTED_TOOLS = {
     "scope_fft", "scope_cursors", "scope_setup_slot", "bench_devices",
     "psu_configure", "psu_output", "psu_measure", "psu_state", "psu_protection", "psu_clear_error",
     "fgen_configure", "fgen_output", "fgen_state", "dmm_configure", "dmm_read", "dmm_state",
+    "all_off", "dmm_run",
 }
 
 
@@ -141,6 +142,8 @@ class BenchService:
     dmm_configure: Callable[[str, str], dict[str, Any]]
     dmm_read: Callable[[str], dict[str, Any]]
     dmm_state: Callable[[str], dict[str, Any]]
+    all_off: Callable[[], dict[str, Any]]
+    dmm_run: Callable[..., dict[str, Any]]
     device_drivers: dict[str, Any]
 
     def close(self) -> None:
@@ -782,6 +785,57 @@ def create_server(
         return record("bench_devices", {"device_id": "system"}, run, device_id="system")
 
     @mcp.tool()
+    def all_off() -> dict[str, Any]:
+        """Turn every source output OFF: PSU, function generator CH1 and CH2, and the scope Gen Out. Always permitted."""
+        def run() -> dict[str, Any]:
+            result: dict[str, Any] = {"all_off": True}
+            errors: list[str] = []
+            with source_interlock:
+                for source_id, channels in (("psu", (None,)), ("fgen", (1, 2))):
+                    config = device_by_id.get(source_id)
+                    if not config or not config.get("enabled", False):
+                        continue
+                    with device_locks.setdefault(source_id, RLock()):
+                        for channel in channels:
+                            try:
+                                driver = get_device_driver(source_id, config["type"])
+                                state = driver.set_output(False) if channel is None else driver.set_output(False, channel)
+                                device_states[source_id].update(state)
+                            except Exception as exc:
+                                errors.append(f"{source_id}{'' if channel is None else f' CH{channel}'}: {exc}")
+                    result[source_id] = dict(device_states[source_id])
+                with device_locks.setdefault(primary_device_id, RLock()):
+                    wgen = shadow_state["wgen"]
+                    try:
+                        shadow_state["wgen"].update(scope.configure_wgen(
+                            False, wgen.get("function", "SIN"), wgen.get("freq_hz", 1000.0),
+                            wgen.get("vpp", 1.0), wgen.get("offset_v", 0.0)))
+                    except Exception as exc:
+                        try:
+                            scope.safe_shutdown()
+                            shadow_state["wgen"]["enabled"] = False
+                        except Exception:
+                            errors.append(f"scope Gen Out: {exc}")
+                    result["wgen"] = dict(shadow_state["wgen"])
+            if errors:
+                raise RuntimeError("all_off could not verify every output OFF: " + "; ".join(errors))
+            return result
+        return record("all_off", {"device_id": "system"}, run, device_id="system")
+
+    @mcp.tool()
+    def dmm_run(
+        device_id: Annotated[str, Field(min_length=1, description='Canonical device_id: "dmm".')] = "dmm",
+        running: bool = True,
+    ) -> dict[str, Any]:
+        """Start (running=true) or stop (running=false) continuous DMM readings, one per second, shown in the portal."""
+        device_id = normalize_device_id(device_id, "dmm")
+        def run() -> dict[str, Any]:
+            device_limits(device_id, "dmm")
+            device_states[device_id]["running"] = bool(running)
+            return {"device_id": device_id, "running": bool(running)}
+        return record("dmm_run", {"device_id": device_id, "running": running}, run, device_id=device_id)
+
+    @mcp.tool()
     def psu_configure(
         device_id: Annotated[str, Field(min_length=1, description='Canonical ID: "psu"; PSU-001 and E36103B are aliases.')] = "psu",
         voltage_v: Annotated[float, Field(ge=0, le=100)] = 0.0,
@@ -985,6 +1039,7 @@ def create_server(
         scope_fft, scope_cursors, scope_setup_slot,
         bench_devices, psu_configure, psu_output, psu_measure, psu_state, psu_protection, psu_clear_error,
         fgen_configure, fgen_output, fgen_state, dmm_configure, dmm_read, dmm_state,
+        all_off, dmm_run,
         device_drivers,
     )
     return service
@@ -1039,6 +1094,19 @@ def create_api_proxy_server(api_url: str | None = None) -> Any:
     def bench_devices() -> dict[str, Any]:
         """Discover instruments and canonical device IDs: scope, psu, fgen, and dmm."""
         return forward("bench_devices", "GET", "/api/v1/devices", {})
+
+    @mcp.tool()
+    def all_off() -> dict[str, Any]:
+        """Turn every source output OFF: PSU, function generator CH1 and CH2, and the scope Gen Out. Always permitted."""
+        return forward("all_off", "POST", "/api/v1/bench/all_off", {})
+
+    @mcp.tool()
+    def dmm_run(device_id: Annotated[str, Field(min_length=1, description='Canonical device_id: "dmm".')] = "dmm",
+                running: bool = True) -> dict[str, Any]:
+        """Start (running=true) or stop (running=false) continuous DMM readings, one per second, shown in the portal."""
+        device_id = normalize_device_id(device_id, "dmm")
+        encoded_id = quote(device_id, safe="")
+        return forward("dmm_run", "POST", f"/api/v1/dmm/{encoded_id}/run", {"running": running})
 
     @mcp.tool()
     def psu_configure(device_id: Annotated[str, Field(min_length=1, description='Exact inventory ID "psu"; aliases PSU-001 and E36103B are accepted.')]= "psu",

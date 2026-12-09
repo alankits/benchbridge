@@ -31,6 +31,7 @@ EXPECTED_TOOLS = {
     "scope_fft", "scope_cursors", "scope_setup_slot", "bench_devices",
     "psu_configure", "psu_output", "psu_measure", "psu_state", "psu_protection", "psu_clear_error",
     "fgen_configure", "fgen_output", "fgen_state", "dmm_configure", "dmm_read", "dmm_state",
+    "all_off", "dmm_run",
 }
 
 SYSTEM_PROMPT = """You are an electronics bench characterization agent.
@@ -76,7 +77,9 @@ it off to satisfy this combination. If a source is unreachable or its OFF state
 cannot be verified, do not configure RES; report the interlock refusal. A
 refused setting does not imply that a previously active output was disabled:
 explicitly call the appropriate output tool with enabled=false when needed for
-a safe requested transition, and report that action with its call ID. Out-of-range settings must remain refused;
+a safe requested transition, and report that action with its call ID. When the user asks to turn
+everything off (all outputs, all sources, emergency stop), call all_off once. To start or stop
+continuous DMM readings, call dmm_run with running=true or false. Out-of-range settings must remain refused;
 do not substitute a nearby value without the user's instruction. Resistance
 mode requires every source to be off and verified; do not attempt it while any
 source is active or unreachable. Once an output enable is refused because DMM

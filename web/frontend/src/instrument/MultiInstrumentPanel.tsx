@@ -34,7 +34,9 @@ export default function MultiInstrumentPanel({ device }: Props) {
   const [nullEnabled, setNullEnabled] = useState(false)
   const [nullOffset, setNullOffset] = useState(0)
   const [triggerMode, setTriggerMode] = useState<'AUTO' | 'SINGLE' | 'HOLD'>('AUTO')
-  const [dmmRunning, setDmmRunning] = useState(false)
+  // Continuous readings run in the backend (dmm_run), so BenchChat and this
+  // button control the same switch and it survives a page reload.
+  const dmmRunning = device.state.running === true
   const [dmmValue, setDmmValue] = useState<number | null>(null)
   const [dmmOverload, setDmmOverload] = useState(false)
   const [history, setHistory] = useState<Array<{ value: number; time: string }>>([])
@@ -137,14 +139,7 @@ export default function MultiInstrumentPanel({ device }: Props) {
       } }
     }
     if (/refused while source output/i.test(error)) {
-      return { label: 'Turn all source outputs off', action: async () => {
-        await send('/api/v1/psu/psu/output', 'POST', { enabled: false })
-        for (const channel of [1, 2]) await send('/api/v1/fgen/fgen/output', 'POST', { channel, enabled: false })
-        const scope = await send('/api/v1/scope/state', 'GET')
-        const wgen = ((scope.data as Payload | undefined)?.state as Payload | undefined)?.wgen ?? (scope.state as Payload | undefined)?.wgen ?? scope.wgen
-        if (wgen && typeof wgen === 'object') await send('/api/v1/scope/wgen', 'POST', { ...(wgen as Payload), enabled: false })
-        return {}
-      } }
+      return { label: 'Turn all source outputs off', action: async () => send('/api/v1/bench/all_off', 'POST') }
     }
     return null
   })()
@@ -186,17 +181,17 @@ export default function MultiInstrumentPanel({ device }: Props) {
     })
   }
 
+  // Readings taken by the backend loop arrive as device state updates.
+  const liveValue = device.type === 'dmm' ? device.state.value : undefined
+  const liveOverload = device.type === 'dmm' ? device.state.overload === true : false
+  const liveReadAt = device.type === 'dmm' ? device.state.read_at : undefined
   useEffect(() => {
-    if (device.type !== 'dmm' || !dmmRunning) return
-    let active = true
-    let timer = 0
-    const poll = async () => {
-      await readDmm()
-      if (active) timer = window.setTimeout(() => void poll(), 1000)
-    }
-    timer = window.setTimeout(() => void poll(), 1000)
-    return () => { active = false; window.clearTimeout(timer) }
-  }, [device.type, dmmRunning, api])
+    if (device.type !== 'dmm' || !dmmRunning || liveReadAt === undefined) return
+    const value = typeof liveValue === 'number' ? liveValue : null
+    setDmmValue(value)
+    setDmmOverload(liveOverload)
+    if (value != null) setHistory((previous) => [{ value, time: new Date().toLocaleTimeString() }, ...previous].slice(0, 24))
+  }, [device.type, dmmRunning, liveValue, liveOverload, liveReadAt])
 
   if (device.type === 'fgen') {
     const activeChannel = (device.state.channels as Record<string, Payload> | undefined)?.[String(fgenChannel)]
@@ -308,7 +303,7 @@ export default function MultiInstrumentPanel({ device }: Props) {
         <SectionHeading title="Measurement Setup" tag="SAFE MODES ONLY" />
         <div className="device-toolbar-row"><label className="instrument-field">Measurement Mode<select value={dmmFunction} onChange={(event) => { setDmmFunction(event.target.value as 'DCV' | 'RES'); setDmmRange('AUTO'); setSettingsDirty(true) }}><option value="DCV">DC Voltage · DCV</option><option value="RES">Resistance · Ω 2W</option></select></label><label className="instrument-field">Range<select value={dmmRange} onChange={(event) => { setDmmRange(event.target.value); setSettingsDirty(true) }}><option value="AUTO">Auto Range</option>{(dmmFunction === 'DCV' ? [0.1, 1, 10, 100] : [100, 1000, 10000, 100000, 1000000]).map((range) => <option key={range} value={range}>{number(range)} {dmmUnits}</option>)}</select></label><label className="instrument-field">NPLC / Aperture<select value={nplc} onChange={(event) => { setNplc(Number(event.target.value)); setSettingsDirty(true) }}>{[0.02, 0.2, 1, 10, 100].map((value) => <option key={value} value={value}>{value} PLC</option>)}</select></label></div>
         <div className="device-toolbar-row"><label className="instrument-field">Trigger<select value={triggerMode} onChange={(event) => { setTriggerMode(event.target.value as 'AUTO' | 'SINGLE' | 'HOLD'); setSettingsDirty(true) }}><option value="AUTO">Auto Trigger</option><option value="SINGLE">Single</option><option value="HOLD">Hold</option></select></label><label className="toggle-setting"><span>Auto Zero</span><input type="checkbox" checked={autoZero} onChange={(event) => { setAutoZero(event.target.checked); setSettingsDirty(true) }} /><i /></label><label className="toggle-setting"><span>Null / Relative</span><input type="checkbox" checked={nullEnabled} onChange={(event) => { setNullEnabled(event.target.checked); setSettingsDirty(true) }} /><i /></label><label className="instrument-field null-offset">Null Offset<input type="number" min="-100" max="100" step="any" value={nullOffset} onChange={(event) => { setNullOffset(Number(event.target.value)); setSettingsDirty(true) }} /></label></div>
-        <div className="device-toolbar-row device-settings-footer"><button className="instrument-action accent-action" disabled={busy} onClick={() => void run(() => send(`${api}/configure`, 'POST', { function: dmmFunction, range_value: dmmRange === 'AUTO' ? 'AUTO' : Number(dmmRange), nplc, auto_zero: autoZero, null_enabled: nullEnabled, null_offset: nullOffset, trigger_mode: triggerMode }), () => setSettingsDirty(false))}><Settings2 size={14} /> APPLY CONFIGURATION</button><button className="illuminated-control active-green" disabled={busy} onClick={() => void readDmm()}><Activity size={14} /> SINGLE</button><button className={`illuminated-control ${dmmRunning ? 'active-green' : ''}`} onClick={() => setDmmRunning((running) => !running)}><Power size={14} /> {dmmRunning ? 'RUNNING' : 'RUN / STOP'}</button><button className="instrument-action" disabled={busy} onClick={() => void run(() => send(`${api}/state`, 'GET'), () => setSettingsDirty(false))}><RefreshCw size={14} /> SYNC</button></div>
+        <div className="device-toolbar-row device-settings-footer"><button className="instrument-action accent-action" disabled={busy} onClick={() => void run(() => send(`${api}/configure`, 'POST', { function: dmmFunction, range_value: dmmRange === 'AUTO' ? 'AUTO' : Number(dmmRange), nplc, auto_zero: autoZero, null_enabled: nullEnabled, null_offset: nullOffset, trigger_mode: triggerMode }), () => setSettingsDirty(false))}><Settings2 size={14} /> APPLY CONFIGURATION</button><button className="illuminated-control active-green" disabled={busy} onClick={() => void readDmm()}><Activity size={14} /> SINGLE</button><button className={`illuminated-control ${dmmRunning ? 'active-green' : ''}`} disabled={busy} onClick={() => void run(() => send(`${api}/run`, 'POST', { running: !dmmRunning }))}><Power size={14} /> {dmmRunning ? 'RUNNING' : 'RUN / STOP'}</button><button className="instrument-action" disabled={busy} onClick={() => void run(() => send(`${api}/state`, 'GET'), () => setSettingsDirty(false))}><RefreshCw size={14} /> SYNC</button></div>
         <div className="safety-reminder"><ShieldAlert size={14} /><span>SAFE INPUTS ONLY · voltage and Ω modes. Keep the <b>3A</b> and <b>10A</b> current jacks empty.</span></div>
       </section>
       <section className="device-control-section dmm-status-panel"><SectionHeading title="Instrument Status" tag="34461A" /><div className="hardware-status-list"><StatusLine label="Mode" value={modeName} /><StatusLine label="Trigger" value={triggerMode} /><StatusLine label="Auto Zero" value={autoZero ? 'ON' : 'OFF'} /><StatusLine label="Null" value={nullEnabled ? `${number(nullOffset)} V REL` : 'OFF'} /><StatusLine label="Read State" value={dmmRunning ? 'CONTINUOUS' : 'IDLE'} /></div></section>

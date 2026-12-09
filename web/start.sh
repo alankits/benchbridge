@@ -28,6 +28,11 @@ if [[ "$PORTAL_HOST" != "127.0.0.1" && "$PORTAL_HOST" != "localhost" ]] \
   exit 1
 fi
 
+# Safety watchdog (its own process): if the API stops answering, it switches
+# every source output off directly over VISA.
+"$PYTHON" -m safety.watchdog --backend "$BACKEND" &
+WATCHDOG_PID=$!
+
 "$PYTHON" -m uvicorn web.api:app --host 127.0.0.1 --port 8000 &
 API_PID=$!
 # --strictPort: fail loudly if 5173 is taken instead of silently moving to
@@ -49,7 +54,10 @@ cleanup() {
   kill_tree "$API_PID"
   kill_tree "$FRONTEND_PID"
   wait "$API_PID" "$FRONTEND_PID" 2>/dev/null || true
+  # Stopped last: it sees the API gone and switches every output off.
+  kill "$WATCHDOG_PID" 2>/dev/null || true
+  wait "$WATCHDOG_PID" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
 
-wait -n "$API_PID" "$FRONTEND_PID"
+wait -n "$API_PID" "$FRONTEND_PID" "$WATCHDOG_PID"

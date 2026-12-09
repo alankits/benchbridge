@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
+import time
 from types import SimpleNamespace
 from typing import Any, Literal
 
@@ -51,6 +52,10 @@ ROOT = Path(__file__).resolve().parents[1]
 SCREENSHOT_DIR = ROOT / "data" / "screenshots"
 DB_PATH = Path(os.environ.get("BENCH_DB_PATH", str(ROOT / "data" / "bench.db"))).resolve()
 BACKEND = os.environ.get("BENCH_BACKEND", "sim")
+# Runbook C: after this many safety refusals in one chat turn the agent must
+# stop calling tools and report.
+MAX_SAFETY_REFUSALS = 3
+DMM_RUN_INTERVAL_S = 1.0
 MODEL = os.environ.get("LLM_MODEL", "qwen3:8b")
 BASE_URL = os.environ.get("LLM_BASE_URL", "http://localhost:11434/v1")
 API_KEY = os.environ.get("LLM_API_KEY", "ollama")
@@ -526,6 +531,15 @@ _ALL_SOURCES_OFF = re.compile(
 )
 
 
+_ALL_OFF_WORDS = re.compile(
+    r"\ball[\s_-]*off\b|\bemergency\s+stop\b|\bstop\s+(?:all\s+outputs|everything)\b"
+    r"|\b(?:kill|cut)\s+(?:all\s+)?(?:the\s+)?(?:outputs?|power)\b",
+    re.IGNORECASE,
+)
+_DMM_RUN_WORDS = r"\b(?:run\w*|start\w*|resume|continuous\w*|keep\s+reading|live\s+readings?)\b"
+_DMM_STOP_WORDS = r"\b(?:stop\w*|pause\w*|halt\w*|freeze)\b"
+
+
 _READING_TOOLS = {"scope_measure", "scope_waveform", "scope_screenshot", "scope_read_state", "scope_cursors_read",
                   "psu_measure", "psu_state", "dmm_read", "dmm_state", "fgen_state", "bench_devices", "bench_status"}
 
@@ -733,6 +747,10 @@ def _change_summary(calls: list[dict[str, Any]]) -> str:
         elif tool == "scope_wgen":
             text = (f"Scope Gen Out {args.get('function')} {args.get('freq_hz')} Hz {args.get('vpp')} Vpp, "
                     f"output {'ON' if args.get('enabled') else 'OFF'}")
+        elif tool == "all_off":
+            text = "All source outputs OFF (PSU, FGEN CH1 and CH2, scope Gen Out)"
+        elif tool == "dmm_run":
+            text = f"DMM continuous readings {'started' if args.get('running') else 'stopped'}"
         elif tool in _MUTATING_TOOLS:
             text = tool
         else:
@@ -765,7 +783,7 @@ _MUTATING_TOOLS = {
     "scope_set_acquisition_type", "scope_set_trigger_sweep",
     "scope_set_timebase", "scope_set_channel", "scope_set_trigger", "scope_set_horizontal_position",
     "psu_configure", "psu_output", "psu_protection", "psu_clear_error",
-    "fgen_configure", "fgen_output", "dmm_configure",
+    "fgen_configure", "fgen_output", "dmm_configure", "all_off", "dmm_run",
 }
 
 
@@ -873,6 +891,16 @@ def _user_authorized_control(tool: str, arguments: dict[str, Any], message: str)
     if (tool in {"psu_output", "fgen_output", "scope_wgen"} and arguments.get("enabled") is False
             and _ALL_SOURCES_OFF.search(text)):
         return True
+    if tool == "all_off":
+        # Only ever switches outputs off.
+        return bool(_ALL_SOURCES_OFF.search(text) or _ALL_OFF_WORDS.search(text))
+    if tool == "dmm_run":
+        dmm_text = " ".join(clause for clause, _actionable in _device_clauses(text, "dmm"))
+        if not dmm_text or re.search(_QUESTION_WORDS, dmm_text) and not re.search(_DMM_RUN_WORDS, dmm_text):
+            return False
+        if arguments.get("running") is False:
+            return bool(re.search(_DMM_STOP_WORDS, dmm_text))
+        return bool(re.search(_DMM_RUN_WORDS, dmm_text)) and not re.search(_DMM_STOP_WORDS, dmm_text)
 
     family = (tool.split("_", 1)[0] if tool.startswith(("psu_", "fgen_", "dmm_"))
               else "wgen" if tool == "scope_wgen" else "scope")
@@ -904,7 +932,12 @@ def _user_authorized_control(tool: str, arguments: dict[str, Any], message: str)
             or re.search(r"\b(?:turn|switch|set)\s+(?:the\s+)?(?:scope\s+)?(?:gen\s*out|wavegen|wave\s*gen)\s+(?:output\s+)?(?:off|disabled?)\b", text)
         )
     if tool == "scope_acquire":
-        return bool(re.search(r"\b(?:run|stop|single|acquire|acquisition)\b", text))
+        # "Stop running the DMM" must never stop the scope: run/stop/single
+        # count only in a clause about the scope.
+        if re.search(r"\b(?:acquire|acquisition)\b", text):
+            return True
+        return any(re.search(r"\b(?:run\w*|stop\w*|single)\b", clause)
+                   for clause, _actionable in device_clauses)
     if tool == "scope_autoscale":
         return bool(re.search(r"\b(?:auto\s*scale|autoscale)\b", text))
     if tool == "scope_default_setup":
@@ -1124,6 +1157,7 @@ class Runtime:
         self.last_user_prompt = ""
         self.stack: AsyncExitStack | None = None
         self.chat_lock = asyncio.Lock()
+        self.dmm_tasks: dict[str, asyncio.Task[None]] = {}
         self.inventory = load_inventory()
         self.safety_limits = SafetyValidator().get_limits()
         primary_id = self.inventory["primary_device_id"]
@@ -1202,6 +1236,20 @@ class Runtime:
     def _apply_scope_state(self, name: str, args: dict[str, Any], result: dict[str, Any]) -> None:
         data = result.get("data", result)
         state = self.broker.state
+        if name == "all_off":
+            for source_id in ("psu", "fgen"):
+                if isinstance(data.get(source_id), dict) and source_id in self.broker.devices:
+                    self.broker.for_device(source_id).state.update(data[source_id])
+            if isinstance(data.get("wgen"), dict):
+                state["wgen"].update(data["wgen"])
+            asyncio.create_task(self.broadcast_state())
+            return
+        if name == "dmm_run":
+            device = self.broker.for_device(str(args["device_id"]))
+            device.state["running"] = bool(data.get("running"))
+            self._set_dmm_running(device.device_id, bool(data.get("running")))
+            asyncio.create_task(self.broadcast_state(device.device_id))
+            return
         if name in {"psu_configure", "psu_output", "psu_measure", "psu_state", "psu_protection", "psu_clear_error",
                     "dmm_configure", "dmm_read", "dmm_state", "fgen_configure", "fgen_output", "fgen_state"}:
             device = self.broker.for_device(str(args["device_id"]))
@@ -1209,10 +1257,12 @@ class Runtime:
                               "power_w", "regulation", "ovp_enabled", "ovp_level_v", "ocp_enabled", "error", "error_active",
                               "remote", "locked", "terminal"}
                              if name.startswith("psu_") else {"function", "value", "unit", "range", "nplc",
-                              "auto_zero", "null_enabled", "null_offset", "trigger_mode"}
+                              "auto_zero", "null_enabled", "null_offset", "trigger_mode", "overload"}
                              if name.startswith("dmm_") else {"function", "freq_hz", "vpp", "offset_v", "load", "output_enabled",
                               "channel", "channel_output_enabled", "phase_deg", "duty_cycle", "channels"})
             device.state.update({key: value for key, value in data.items() if key in allowed_state})
+            if name == "dmm_read":
+                device.state["read_at"] = time.time()  # lets the portal log repeated equal values
             device.connected = True
             device.error = None
             if result.get("identity"):
@@ -1271,6 +1321,42 @@ class Runtime:
             self.broker.for_device().error = result.get("error")
         if (name.startswith("scope_") and name not in {"scope_measure", "scope_waveform", "scope_screenshot"}) or name == "bench_status":
             asyncio.create_task(self.broadcast_state())
+
+    def _set_dmm_running(self, device_id: str, running: bool) -> None:
+        """Start or stop the background loop that reads the DMM once a second."""
+        task = self.dmm_tasks.get(device_id)
+        if running and (task is None or task.done()):
+            self.dmm_tasks[device_id] = asyncio.create_task(self._dmm_run_loop(device_id))
+        elif not running and task is not None:
+            task.cancel()
+            self.dmm_tasks.pop(device_id, None)
+
+    async def _dmm_run_loop(self, device_id: str) -> None:
+        failures = 0
+        try:
+            while self.session is not None:
+                await asyncio.sleep(DMM_RUN_INTERVAL_S)
+                try:
+                    result = await self.scope_tool("dmm_read", {"device_id": device_id}, "monitor")
+                    failures = 0 if isinstance(result, dict) and result.get("status") == "ok" else failures + 1
+                except Exception:
+                    failures += 1
+                    logging.exception("Continuous DMM read failed")
+                if failures >= 5:
+                    # Stop instead of hammering an instrument that does not answer.
+                    break
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if self.dmm_tasks.get(device_id) is asyncio.current_task():
+                self.dmm_tasks.pop(device_id, None)
+                device = self.broker.devices.get(device_id)
+                if device is not None and device.state.get("running"):
+                    device.state["running"] = False
+                    try:
+                        asyncio.get_running_loop().create_task(self.broadcast_state(device_id))
+                    except RuntimeError:
+                        pass
 
     async def broadcast_state(self, device_id: str | None = None) -> None:
         message = {"type": "state_patch", "device_id": device_id or self.broker.primary_device_id,
@@ -1366,6 +1452,9 @@ class Runtime:
                 raise RuntimeError(self.start_error) from exc
 
     async def close(self) -> None:
+        for task in list(self.dmm_tasks.values()):
+            task.cancel()
+        self.dmm_tasks.clear()
         try:
             if self.client is not None:
                 await self.client.close()
@@ -1767,6 +1856,12 @@ class Runtime:
                         self._fill_from_current_state(name, args)
                         _correct_unit_slips(name, args, requested_values)
                         _enforce_typed_values(name, args, user_message)
+                        if name == "dmm_run" and not isinstance(args.get("running"), bool):
+                            dmm_text = " ".join(c for c, _a in _device_clauses(user_message.lower(), "dmm"))
+                            if re.search(_DMM_STOP_WORDS, dmm_text):
+                                args["running"] = False
+                            elif re.search(_DMM_RUN_WORDS, dmm_text):
+                                args["running"] = True
                         if name in {"psu_output", "fgen_output"} and not isinstance(args.get("enabled"), bool):
                             inferred = _infer_output_state(user_message)
                             if inferred is not None:
@@ -2016,6 +2111,17 @@ class Runtime:
                     if unauthorized_rounds >= 2:
                         force_final = True
                         continue
+                safety_refusals = sum(
+                    1 for item in turn_messages
+                    if item.get("status") == "refused" and isinstance(item.get("result"), dict)
+                    and not item["result"].get("configure_first")
+                    and not str(item["result"].get("reason", "")).startswith("Control was blocked"))
+                if safety_refusals >= MAX_SAFETY_REFUSALS and not stop_reason:
+                    # Runbook C: an agent that keeps hitting the limits ends its
+                    # run and reports, instead of trying more values.
+                    force_final = True
+                    interlock_final = True  # no bridge follow-up rounds either
+                    continue
                 if stop_reason:
                     if stop_reason == "Tool-call safety cap reached." and force_final_after_duplicate:
                         stop_reason = None
@@ -2269,6 +2375,14 @@ app.add_middleware(
 )
 SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/screenshots", StaticFiles(directory=SCREENSHOT_DIR), name="screenshots")
+
+
+@app.get("/api/health")
+async def get_health() -> dict[str, Any]:
+    """Liveness for the safety watchdog: the API and its instrument session are up."""
+    if runtime.session is None:
+        raise HTTPException(status_code=503, detail=runtime.start_error or "Bench service is not connected")
+    return {"ok": True, "backend": BACKEND}
 
 
 @app.get("/api/status")
@@ -2526,6 +2640,20 @@ async def psu_protection(device_id: str, request: PsuProtectionRequest) -> dict[
 @app.post("/api/v1/psu/{device_id}/clear-error")
 async def psu_clear_error(device_id: str) -> dict[str, Any]:
     return await runtime.scope_tool("psu_clear_error", {"device_id": device_id}, "api")
+
+
+class DmmRunRequest(BaseModel):
+    running: bool
+
+
+@app.post("/api/v1/dmm/{device_id}/run")
+async def dmm_run(device_id: str, request: DmmRunRequest) -> dict[str, Any]:
+    return await runtime.scope_tool("dmm_run", {"device_id": device_id, **request.model_dump()}, "api")
+
+
+@app.post("/api/v1/bench/all_off")
+async def bench_all_off() -> dict[str, Any]:
+    return await runtime.scope_tool("all_off", {}, "api")
 
 
 @app.post("/api/v1/dmm/{device_id}/configure")

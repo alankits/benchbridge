@@ -30,6 +30,9 @@ button:disabled { cursor: not-allowed; }
 .status-dot { display: inline-block; width: 6px; height: 6px; flex: none; border-radius: 999px; }
 .reset-button { display: flex; height: 31px; align-items: center; gap: 7px; border: 1px solid #334155; border-radius: 7px; background: transparent; padding: 0 10px; color: #aab6c4; font-size: 11px; transition: .15s; }
 .reset-button:hover { border-color: #64748b; color: #f1f5f9; background: #151c26; }
+.all-off-button { border-color: #b91c1c; color: #fecaca; background: #450a0a; font-weight: 700; letter-spacing: .04em; }
+.all-off-button:hover { border-color: #ef4444; color: #fff; background: #7f1d1d; }
+.all-off-button:disabled { opacity: .7; cursor: wait; }
 
 .workspace { display: grid; }
 .panel-shell { overflow: hidden; border: 1px solid #202a36; border-radius: 11px; background: #0d1219; box-shadow: 0 12px 30px rgba(0, 0, 0, .12); }
