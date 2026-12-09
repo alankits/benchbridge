@@ -747,3 +747,12 @@ body { background: #0b0e13; color: #f1f5f9; }
 /* One-click remedy shown next to a safety-interlock refusal */
 .quick-fix { margin-left: 0.75rem; padding: 2px 10px; border-radius: 4px; border: 1px solid #fbbf24; background: rgba(251, 191, 36, 0.12); color: #fde68a; font-size: 0.75rem; font-weight: 600; cursor: pointer; }
 .quick-fix:hover { background: rgba(251, 191, 36, 0.25); }
+
+/* Signed-in user and logout (login gate) */
+.user-chip { display: flex; height: 31px; flex: none; align-items: center; gap: 8px; border: 1px solid #263342; border-radius: 7px; background: #0e141c; padding: 0 4px; }
+.logout-button { flex: none; }
+@media (min-width: 1536px) { .user-chip { padding-right: 9px; } }
+.user-avatar { display: grid; width: 23px; height: 23px; place-items: center; border-radius: 6px; background: linear-gradient(135deg, #8b1c2b, #5a0f1b); color: #f5c76b; font-size: 11px; font-weight: 800; }
+.user-name { color: #d3dbe5; font-size: 10px; font-weight: 600; }
+.user-role { color: #64748b; font-size: 8.5px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }
+.logout-button:hover { border-color: #9f1239; color: #fecdd3; background: #2a0d14; }

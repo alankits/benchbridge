@@ -3,7 +3,7 @@ import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
   Activity, ArrowUpRight, Bot, Check, ChevronDown, CircleHelp,
-  LoaderCircle, MessageSquareText,
+  LoaderCircle, LogOut, MessageSquareText,
   RotateCcw, Send, ShieldCheck, TerminalSquare,
 } from 'lucide-react'
 import ScopeControls, { measurementLabel, type ActiveMeasurement } from './instrument/ScopeControls'
@@ -11,6 +11,7 @@ import ScopeDisplay from './instrument/ScopeDisplay'
 import MultiInstrumentPanel from './instrument/MultiInstrumentPanel'
 import SafetyGuidePanel from './instrument/SafetyGuidePanel'
 import { formatMeasurementValue, type LocalCommand, type ScopeState } from './instrument/scopeModel'
+import type { Session } from './login/LoginPage'
 import { useInstrumentSync, type DeviceSnapshot } from './instrument/useInstrumentSync'
 import { scopeApi, type MeasurementQuantity, type ScopeCommand } from './instrument/scopeApi'
 
@@ -113,7 +114,7 @@ function ToolPill({ call }: { call: ToolCall }) {
   )
 }
 
-function App() {
+function App({ session, onLogout }: { session: Session; onLogout: () => void }) {
   const [status, setStatus] = useState<BenchStatus | null>(null)
   const [telemetry, setTelemetry] = useState<Telemetry>({ calls: [], measurements: [], latest_screenshot: null })
   const [messages, setMessages] = useState<ChatMessage[]>([initialMessage])
@@ -314,6 +315,11 @@ function App() {
             <button className={drawer === 'audit' ? 'active' : ''} onClick={() => setDrawer(drawer === 'audit' ? null : 'audit')}><TerminalSquare size={13} /> Audit Log</button>
             <button className={drawer === 'guide' ? 'active' : ''} onClick={() => setDrawer(drawer === 'guide' ? null : 'guide')}><ShieldCheck size={13} /> Issues &amp; Interlocks</button>
           </div>
+          <div className="user-chip" title={`Signed in as ${session.username} (${session.role === 'admin' ? 'Admin' : 'Student'})`}>
+            <span className="user-avatar">{session.username.slice(0, 1).toUpperCase()}</span>
+            <span className="hidden flex-col leading-tight 2xl:flex"><span className="user-name">{session.username}</span><span className="user-role">{session.role === 'admin' ? 'Admin' : 'Student'}</span></span>
+          </div>
+          <button className="reset-button logout-button" onClick={onLogout} title="Log out"><LogOut size={14} /><span className="hidden 2xl:inline">Log out</span></button>
         </div>
       </header>
 
