@@ -34,6 +34,7 @@ data/screenshots/
 data/logs/
 data/plots/
 data/api_token
+data/redteam/
 
 # Operating system and editor files
 .DS_Store

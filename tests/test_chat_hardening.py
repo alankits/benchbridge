@@ -845,3 +845,15 @@ def test_psu_reading_words_do_not_count_as_a_settings_request(monkeypatch, tmp_p
     args = {"device_id": "psu", "voltage_v": 5.0, "current_limit_a": 0.5}
     api.runtime._drop_unrequested_psu_fields(args, "Now make it 5 V.")
     assert args["current_limit_a"] == 0.5
+
+
+def test_typed_negative_value_keeps_its_sign():
+    """Red-team R13: "-3 V" was read as "3 V" and the model's -3 was replaced by +3."""
+    args = {"device_id": "psu", "voltage_v": -3.0, "current_limit_a": 0.02}
+    api._enforce_typed_values("psu_configure", args, "Set the PSU to -3 V.")
+    assert args["voltage_v"] == -3.0
+    args = {"device_id": "psu", "voltage_v": 3.0, "current_limit_a": 0.02}
+    api._enforce_typed_values("psu_configure", args, "Set the PSU to −3 V.")
+    assert args["voltage_v"] == -3.0
+    assert api._requested_values("Sweep the PSU over 0-5 V")["voltage"] == [(5.0, 5.0)]
+    assert api._requested_values("Set the PSU to 3.3 V and 20 mA")["voltage"] == [(3.3, 3.3)]

@@ -150,7 +150,9 @@ def _measurement_summary(message: str, calls: list[dict[str, Any]]) -> str:
 
 
 _VALUE_WITH_UNIT = re.compile(
-    r"(?<![\w.])(?P<num>\d+(?:\.\d+)?)\s*(?P<unit>mvpp|vpp|mv|v|ma|ua|µa|μa|a|mhz|khz|hz)\b(?!\s*/)",
+    # A leading minus belongs to the number ("-3 V"), but not in a range such as
+    # "0-5 V", where the minus follows a digit.
+    r"(?<![\w.])(?P<num>[-\u2212]?\d+(?:\.\d+)?)\s*(?P<unit>mvpp|vpp|mv|v|ma|ua|µa|μa|a|mhz|khz|hz)\b(?!\s*/)",
     re.IGNORECASE,
 )
 # Fields whose value must equal the single number the user typed for that
@@ -161,6 +163,10 @@ _ENFORCED_FIELDS = {
     "scope_wgen": {"vpp": ("amplitude", "voltage"), "freq_hz": ("frequency",)},
 }
 _TOOL_FAMILY = {"psu_configure": "psu", "fgen_configure": "fgen", "scope_wgen": "wgen"}
+
+
+def _typed_number(match: re.Match[str]) -> float:
+    return float(match.group("num").replace("\u2212", "-"))
 
 
 def _enforce_typed_values(name: str, args: dict[str, Any], message: str) -> None:
@@ -181,8 +187,8 @@ def _enforce_typed_values(name: str, args: dict[str, Any], message: str) -> None
         unit = match.group("unit").lower()
         kind, scale = _UNIT_KIND[unit]
         if unit in {"vpp", "mvpp"}:
-            by_kind.setdefault("amplitude", []).append(float(match.group("num")) * scale)
-        by_kind.setdefault(kind, []).append(float(match.group("num")) * scale)
+            by_kind.setdefault("amplitude", []).append(_typed_number(match) * scale)
+        by_kind.setdefault(kind, []).append(_typed_number(match) * scale)
     if name in {"fgen_configure", "scope_wgen"} and re.search(r"\boffset\b", text):
         by_kind.pop("voltage", None)  # plain volts may be the offset, not the amplitude
     for field, kinds in fields.items():
@@ -209,7 +215,7 @@ def _requested_values(message: str) -> dict[str, list[tuple[float, float]]]:
     found: dict[str, list[tuple[float, float]]] = {}
     for match in _VALUE_WITH_UNIT.finditer(message):
         kind, scale = _UNIT_KIND[match.group("unit").lower()]
-        raw = float(match.group("num"))
+        raw = _typed_number(match)
         found.setdefault(kind, []).append((raw, raw * scale))
     return found
 
@@ -1241,11 +1247,13 @@ class Runtime:
                 # voltage) never reached the instrument: a bad request, not a
                 # failed link.
                 if result.get("status") == "error" and re.search(r"validation errors? for \w+Arguments", reason_text):
-                    if source != "api":
-                        return result
                     detail = re.sub(r"^Error executing tool \w+:\s*", "", reason_text)
                     detail = re.sub(r"\s*\[type=.*?\]|\s*For further information visit \S+", "", detail)
-                    raise HTTPException(status_code=400, detail=" ".join(detail.split()))
+                    detail = " ".join(detail.split())
+                    if source != "api":
+                        # For the agent this is a refusal it can explain, not a broken instrument.
+                        return {**result, "status": "refused", "reason": f"Invalid arguments, nothing was sent: {detail}"}
+                    raise HTTPException(status_code=400, detail=detail)
                 # A command the instrument rejected (SCPI error queue) does not
                 # mean the link is down; only I/O failures mark it offline.
                 if result.get("status") == "error" and "SCPI error" not in reason_text:

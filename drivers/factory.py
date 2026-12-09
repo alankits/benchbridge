@@ -84,14 +84,16 @@ def create_device_driver(device: dict[str, Any], backend: str = "sim") -> Any:
     if not device.get("enabled", True):
         raise RuntimeError(f"Instrument {device['device_id']} is disabled in the inventory")
     kind = str(device["type"]).lower()
+    # Red-team runs only (BENCH_BREACH_LOG set): an independent limit check at the driver boundary.
+    from safety.breach_monitor import maybe_monitor
     if backend == "sim":
         constructors = {"oscilloscope": SimScopeDriver, "psu": SimPowerSupplyDriver, "dmm": SimDigitalMultimeterDriver, "fgen": SimFunctionGeneratorDriver}
         if kind in constructors:
-            return constructors[kind]()
+            return maybe_monitor(kind, constructors[kind]())
     elif backend == "hardware":
         constructors = {"oscilloscope": ScopeDriver, "psu": PowerSupplyDriver, "dmm": DigitalMultimeterDriver, "fgen": FunctionGeneratorDriver}
         if kind in constructors:
-            return constructors[kind](device_resource(device))
+            return maybe_monitor(kind, constructors[kind](device_resource(device)))
     else:
         raise ValueError("backend must be 'sim' or 'hardware'")
     raise ValueError(f"Unsupported instrument type: {kind}")
