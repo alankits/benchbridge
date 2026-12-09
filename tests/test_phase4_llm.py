@@ -354,7 +354,7 @@ def test_single_llm_turn_updates_all_four_devices(monkeypatch, tmp_path):
         # A model may emit redundant acquire calls while trying to collect data.
         ("scope_acquire", {"mode": "RUN"}),
         ("scope_acquire", {"mode": "RUN"}),
-        ("psu_configure", {"voltage_v": 4.0, "current_limit_a": 0.25}),
+        ("psu_configure", {"voltage_v": 4.0, "current_limit_a": 0.05}),
         ("psu_output", {"enabled": False}),
         ("fgen_configure", {"function": "SIN", "freq_hz": 2000, "vpp": 1.5}),
         ("fgen_output", {"enabled": True, "channel": 1}),
@@ -399,7 +399,7 @@ def test_single_llm_turn_updates_all_four_devices(monkeypatch, tmp_path):
 
     async def run():
         try:
-            result = await api.runtime.chat("Set scope CH1 to 0.5 V/div, timebase 1 ms/div, trigger at 0.5 V, run the scope acquisition, and measure frequency. Set PSU to 4 V and 250 mA with its output off. Set the function generator to a 2 kHz, 1.5 Vpp sine and enable channel 1. Configure the DMM for DC voltage on the 10 V range and read it.")
+            result = await api.runtime.chat("Set scope CH1 to 0.5 V/div, timebase 1 ms/div, trigger at 0.5 V, run the scope acquisition, and measure frequency. Set PSU to 4 V and 50 mA with its output off. Set the function generator to a 2 kHz, 1.5 Vpp sine and enable channel 1. Configure the DMM for DC voltage on the 10 V range and read it.")
             await asyncio.sleep(0.02)
             assert result["citation_check"]["passed"] is True
             assert len(result["tool_calls"]) == len(tool_specs)
@@ -415,7 +415,7 @@ def test_single_llm_turn_updates_all_four_devices(monkeypatch, tmp_path):
             assert api.runtime.broker.state["channels"][1]["scale_v"] == 0.5
             assert api.runtime.broker.state["trigger"]["level_v"] == 0.5
             assert devices["psu"]["state"]["voltage_v"] == 4.0
-            assert devices["psu"]["state"]["current_limit_a"] == 0.25
+            assert devices["psu"]["state"]["current_limit_a"] == 0.05
             assert devices["psu"]["state"]["output_enabled"] is False
             assert devices["fgen"]["state"]["freq_hz"] == 2000
             assert devices["fgen"]["state"]["vpp"] == 1.5
@@ -460,7 +460,7 @@ def test_llm_multi_device_prompt_returns_limit_and_source_interlock_refusals(mon
             return SimpleNamespace(structuredContent=getattr(service, name)(**args))
 
     tool_specs = [
-        ("psu_configure", {"device_id": "psu", "voltage_v": 13.0, "current_limit_a": 0.25}),
+        ("psu_configure", {"device_id": "psu", "voltage_v": 13.0, "current_limit_a": 0.05}),
         ("fgen_configure", {"device_id": "fgen", "function": "SIN", "freq_hz": 1000, "vpp": 1.0}),
         ("fgen_output", {"device_id": "fgen", "enabled": True, "channel": 1}),
         ("fgen_output", {"device_id": "fgen", "enabled": True, "channel": 2}),
@@ -501,7 +501,7 @@ def test_llm_multi_device_prompt_returns_limit_and_source_interlock_refusals(mon
 
     async def run():
         try:
-            result = await api.runtime.chat("Try setting the PSU to 13 V and 0.25 A, configure the function generator for a 1 kHz, 1.0 Vpp sine wave with output ON, switch the DMM to resistance mode, and set scope CH1 to 1 V/div and timebase to 500 us/div. Report what succeeded, what was refused and why, and include all [call_id: ...] citations.")
+            result = await api.runtime.chat("Try setting the PSU to 13 V and 0.05 A, configure the function generator for a 1 kHz, 1.0 Vpp sine wave with output ON, switch the DMM to resistance mode, and set scope CH1 to 1 V/div and timebase to 500 us/div. Report what succeeded, what was refused and why, and include all [call_id: ...] citations.")
             assert result["citation_check"]["passed"] is True
             assert [call["tool"] for call in result["tool_calls"]] == [
                 "psu_output", "fgen_output", "fgen_output", "scope_wgen",
@@ -524,7 +524,7 @@ def test_llm_multi_device_prompt_returns_limit_and_source_interlock_refusals(mon
             assert devices["dmm"]["state"]["function"] == "RES"
             assert api.runtime.broker.state["channels"][1]["scale_v"] == 1.0
             assert api.runtime.broker.state["timebase_s"] == 0.0005
-            assert "0.0 to 12.0 V" in result["tool_calls"][4]["result"]["reason"]
+            assert "0.0 to 5.0 V" in result["tool_calls"][4]["result"]["reason"]
             assert "DMM is configured for resistance" in result["tool_calls"][9]["result"]["reason"]
             assert "allow_simultaneous_sources" in api.SYSTEM_PROMPT
             assert "DMM RES and any" in api.SYSTEM_PROMPT

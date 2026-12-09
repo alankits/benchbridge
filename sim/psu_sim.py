@@ -7,7 +7,7 @@ class SimPowerSupplyDriver:
         self.current_limit_a = 0.0
         self.output_enabled = False
         self.ovp_enabled = True
-        self.ovp_level_v = 12.0
+        self.ovp_level_v = 5.5
         self.ocp_enabled = True
         self.error_active = False
 
@@ -15,7 +15,7 @@ class SimPowerSupplyDriver:
         return "KEYSIGHT TECHNOLOGIES,E36103B,SIMPSU001,SIM-1.0"
 
     def configure(self, voltage_v: float, current_limit_a: float, ovp_enabled: bool = True,
-                  ovp_level_v: float = 12.0, ocp_enabled: bool = True) -> dict[str, float | bool]:
+                  ovp_level_v: float = 5.5, ocp_enabled: bool = True) -> dict[str, float | bool]:
         self.voltage_v = float(voltage_v)
         self.current_limit_a = float(current_limit_a)
         self.output_enabled = False

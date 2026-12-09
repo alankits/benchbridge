@@ -47,7 +47,7 @@ def _initial_device_state(device_type: str) -> dict[str, Any]:
     if device_type == "psu":
         return {"voltage_v": 0.0, "current_limit_a": 0.0, "output_enabled": False,
                 "measured_voltage_v": 0.0, "measured_current_a": 0.0, "power_w": 0.0,
-                "ovp_enabled": True, "ovp_level_v": 12.0, "ocp_enabled": True,
+                "ovp_enabled": True, "ovp_level_v": 5.5, "ocp_enabled": True,
                 "error_active": False, "terminal": "FRONT", "remote": False, "locked": False}
     if device_type == "dmm":
         return {"function": "DCV", "value": None, "unit": "V", "range": "AUTO", "nplc": 1.0,

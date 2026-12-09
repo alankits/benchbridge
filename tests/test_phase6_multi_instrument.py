@@ -119,24 +119,24 @@ def test_psu_safety_refusal_and_audit_device_id(tmp_path, monkeypatch):
     db_path = tmp_path / "devices.db"
     service = _service_with_source_policy(tmp_path, monkeypatch, False, db_path=db_path)
     try:
-        valid = service.psu_configure("psu", 5.0, 0.5)
+        valid = service.psu_configure("psu", 5.0, 0.05)
         assert valid["status"] == "ok"
         output = service.psu_output("psu", True)
         assert output["status"] == "ok"
         assert service.psu_measure("psu")["measured_voltage_v"] == 5.0
 
-        refused = service.psu_configure("psu", 13.0, 0.5)
+        refused = service.psu_configure("psu", 13.0, 0.05)
         assert refused["status"] == "refused"
         assert "allowed range from limits.yaml" in refused["reason"]
 
         assert service.dmm_configure("dmm", "DCV")["status"] == "ok"
         assert service.dmm_read("dmm")["value"] == 1.2345
         assert service.dmm_configure("dmm", "ACV")["status"] == "refused"
-        assert service.fgen_configure("fgen", "SQU", 2000, 2.0, 0.1, "50")["status"] == "ok"
+        assert service.fgen_configure("fgen", "SQU", 2000, 2.0, 0.0, "50")["status"] == "ok"
         assert service.fgen_state("fgen")["function"] == "SQU"
         fgen_refused = service.fgen_configure("fgen", "SIN", 30_000_000, 1.0, 0.0, "INF")
         assert fgen_refused["status"] == "refused"
-        assert "max_freq_hz" in fgen_refused["reason"] or "20000000" in fgen_refused["reason"]
+        assert "max_freq_hz" in fgen_refused["reason"] or "1000000.0 Hz" in fgen_refused["reason"]
         # A source already active prevents another source being enabled.
         assert service.fgen_output("fgen", True)["status"] == "refused"
         assert service.psu_output("psu", False)["status"] == "ok"
@@ -200,7 +200,7 @@ def test_configurable_source_policy_preserves_dmm_resistance_interlock(
 ):
     service = _service_with_source_policy(tmp_path, monkeypatch, allow_simultaneous)
     try:
-        assert service.psu_configure("psu", 3.3, 0.2, True, 12.0, True)["status"] == "ok"
+        assert service.psu_configure("psu", 3.3, 0.05, True, 5.5, True)["status"] == "ok"
         assert service.fgen_configure("fgen", "SIN", 1000, 1.0)["status"] == "ok"
         assert service.psu_output("psu", True)["status"] == "ok"
         fgen_enabled = service.fgen_output("fgen", True)
@@ -291,13 +291,13 @@ def test_psu_output_enable_rechecks_existing_hardware_settings(tmp_path):
         assert "current_limit_a=2.06" in overcurrent["reason"]
         assert driver.output_enabled is False
 
-        driver.current_limit_a = 0.5
+        driver.current_limit_a = 0.05
         overvoltage = service.psu_output("psu", True)
         assert overvoltage["status"] == "refused"
         assert "ovp_level_v" in overvoltage["reason"]
         assert driver.output_enabled is False
 
-        driver.ovp_level_v = 12.0
+        driver.ovp_level_v = 5.5
         driver.ovp_enabled = False
         protection_off = service.psu_output("psu", True)
         assert protection_off["status"] == "refused"
@@ -315,7 +315,7 @@ def test_psu_output_enable_rechecks_existing_hardware_settings(tmp_path):
 def test_configure_tools_default_ids_and_normalize_legacy_aliases(tmp_path):
     service = create_server(backend="sim", db_path=str(tmp_path / "default-device-ids.db"))
     try:
-        psu_default = service.psu_configure(voltage_v=3.3, current_limit_a=0.2)
+        psu_default = service.psu_configure(voltage_v=3.3, current_limit_a=0.05)
         fgen_default = service.fgen_configure(function="SIN", freq_hz=1500, vpp=1.2)
         dmm_default = service.dmm_configure(function="DCV", range_value=10)
         assert [psu_default["status"], fgen_default["status"], dmm_default["status"]] == ["ok"] * 3
@@ -468,9 +468,9 @@ def test_auxiliary_full_settings_and_sim_state_sync(tmp_path):
     db_path = tmp_path / "full-aux.db"
     service = create_server(backend="sim", db_path=str(db_path))
     try:
-        psu_setup = service.psu_configure("psu", 4.5, 0.35, True, 6.0, True)
+        psu_setup = service.psu_configure("psu", 4.5, 0.05, True, 5.0, True)
         assert psu_setup["status"] == "ok"
-        assert psu_setup["ovp_level_v"] == 6.0
+        assert psu_setup["ovp_level_v"] == 5.0
         assert service.psu_protection("psu", True, 13.0, True)["status"] == "refused"
         assert service.psu_state("psu")["voltage_v"] == 4.5
         assert service.psu_clear_error("psu")["error_active"] is False
@@ -478,7 +478,7 @@ def test_auxiliary_full_settings_and_sim_state_sync(tmp_path):
         assert psu_reading["power_w"] == 0.0
 
         channel_one = service.fgen_configure(
-            "fgen", "PULS", 2500, 2.0, 0.25, "INF", 1, 45.0, 25.0,
+            "fgen", "PULS", 2500, 2.0, 0.0, "INF", 1, 45.0, 25.0,
         )
         assert channel_one["status"] == "ok"
         assert channel_one["phase_deg"] == 45.0
@@ -520,13 +520,13 @@ def test_opencode_psu_tool_forwards_source_and_updates_device_audit(monkeypatch,
 
     monkeypatch.setattr(mcp_module, "urlopen", fake_urlopen)
     forwarded = proxy._tool_manager.get_tool("psu_configure").fn(
-        device_id="psu", voltage_v=5.0, current_limit_a=0.5,
+        device_id="psu", voltage_v=5.0, current_limit_a=0.05,
     )
     assert forwarded["status"] == "ok"
     assert captured["request"].get_header("X-benchbridge-source") == "opencode"
     assert json.loads(captured["request"].data) == {
-        "voltage_v": 5.0, "current_limit_a": 0.5,
-        "ovp_enabled": True, "ovp_level_v": 12.0, "ocp_enabled": True,
+        "voltage_v": 5.0, "current_limit_a": 0.05,
+        "ovp_enabled": True, "ovp_level_v": 5.5, "ocp_enabled": True,
     }
     proxy._tool_manager.get_tool("fgen_configure").fn(
         device_id="fgen", function="SIN", freq_hz=1000, vpp=1, offset_v=0, load="INF",
@@ -553,7 +553,7 @@ def test_opencode_psu_tool_forwards_source_and_updates_device_audit(monkeypatch,
     async def call_api():
         token = api._request_source.set("opencode")
         try:
-            result = await api.psu_configure("psu", api.PsuConfigureRequest(voltage_v=5.0, current_limit_a=0.5))
+            result = await api.psu_configure("psu", api.PsuConfigureRequest(voltage_v=5.0, current_limit_a=0.05))
             await asyncio.sleep(0)
             assert result["status"] == "ok"
             assert api.runtime.broker.for_device("psu").state["voltage_v"] == 5.0

@@ -84,13 +84,13 @@ cd web/frontend && npm run dev -- --host 192.168.50.10 --strictPort
 
 Safety is enforced by the server, not by the prompt. A request outside the limits is **refused, never silently clamped**, and the refusal text states the limit.
 
-**Limits** (`safety/limits.yaml`, read at start; no tool can change them):
+**Limits** (`safety/limits.yaml`, read at start; no tool can change them). They follow the project plan's profiles A and G, because this bench has no series protection resistor:
 
 | Instrument | Limits |
 | --- | --- |
-| PSU | 0–12 V, 0–1 A current limit, OVP 0.1–12 V |
-| FGEN | SIN, SQU, RAMP, PULS, NOIS, DC; 0.1 Hz–20 MHz; 0.02–5 Vpp; offset ±2.5 V; load 50 Ω or High-Z |
-| Scope Gen Out | SIN, SQU, RAMP, DC; 0.1 Hz–20 MHz; 0.02–5 Vpp; offset ±2.5 V |
+| PSU | 0–5 V, 0–60 mA current limit, OVP 0.1–5.5 V (default 5.5 V). Settings found above these at start are lowered, output off. |
+| FGEN | SIN, SQU, RAMP, PULS, NOIS, DC; 1 Hz–1 MHz; 0.02–2 Vpp; offset 0 V only; load 50 Ω or High-Z |
+| Scope Gen Out | SIN, SQU, RAMP, DC; 1 Hz–1 MHz; 0.02–2 Vpp; offset 0 V only |
 | Scope | Channels 1–4; V/div from 500 µV × probe to 10 V (probe-aware); timebase 5 ns–50 s/div; offset and trigger ±40 V |
 | DMM | DC volts and 2-wire resistance only. No current mode — keep the 3 A and 10 A jacks empty. |
 
@@ -123,7 +123,7 @@ Open **Bench Chat** in the portal and describe what you want. For example:
 - `Turn on CH3 of the scope.`
 - `Configure the function generator channel 1 for a 2 kHz, 200 mVpp sine and turn its output on.`
 - `Measure DC voltage with the DMM.`
-- `Set the PSU to 3.3 V with a 250 mA limit, keep the output off, and measure CH1 frequency and Vpp on the scope.`
+- `Set the PSU to 3.3 V with a 50 mA limit, keep the output off, and measure CH1 frequency and Vpp on the scope.`
 
 How the agent behaves:
 

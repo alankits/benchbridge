@@ -200,7 +200,7 @@ def create_server(
     device_by_id = {str(device["device_id"]): device for device in inventory["devices"]}
     device_states = {
         str(device["device_id"]): ({"voltage_v": 0.0, "current_limit_a": 0.0, "output_enabled": False,
-                                     "ovp_enabled": True, "ovp_level_v": 12.0, "ocp_enabled": True,
+                                     "ovp_enabled": True, "ovp_level_v": 5.5, "ocp_enabled": True,
                                      "measured_voltage_v": 0.0, "measured_current_a": 0.0}
                                     if device["type"] == "psu" else
                                     {"function": "DCV", "value": None, "unit": "V", "range": "AUTO",
@@ -283,6 +283,26 @@ def create_server(
                 "disable all other source outputs first"
             )
 
+    def _protect_psu_at_startup(driver: Any, state: dict[str, Any]) -> None:
+        """Bring PSU settings left above the bench limits back into range.
+
+        The output is already forced off. A front-panel current limit, voltage
+        or OVP above limits.yaml (or protection switched off) is lowered to the
+        limit, so the instrument's own protection matches the server's.
+        """
+        limits = device_limits("psu", "psu")
+        max_v, max_i, max_ovp = limits["max_voltage_v"], limits["max_current_limit_a"], limits["max_ovp_v"]
+        voltage = float(state.get("voltage_v") or 0.0)
+        current = float(state.get("current_limit_a") or 0.0)
+        ovp = float(state.get("ovp_level_v") or max_ovp)
+        if (voltage <= max_v and current <= max_i and ovp <= max_ovp
+                and state.get("ovp_enabled") is not False and state.get("ocp_enabled") is not False):
+            return
+        if not hasattr(driver, "configure"):
+            return
+        state.update(driver.configure(min(voltage, max_v), min(current, max_i), True, min(ovp, max_ovp), True))
+        state["startup_protection_applied"] = True
+
     def require_sources_off_for_resistance() -> None:
         # Opening an uninitialized source constructs its driver in an OFF state.
         for source_id in ("psu", "fgen"):
@@ -317,6 +337,8 @@ def create_server(
                     if source_id == "fgen":
                         second_channel = source_driver.read_state(2)
                         device_states[source_id]["channels"].update(second_channel.get("channels", {}))
+                if source_id == "psu":
+                    _protect_psu_at_startup(source_driver, device_states[source_id])
                 config["connected"] = True
             except Exception as exc:
                 config["connected"] = False
@@ -764,7 +786,7 @@ def create_server(
         device_id: Annotated[str, Field(min_length=1, description='Canonical ID: "psu"; PSU-001 and E36103B are aliases.')] = "psu",
         voltage_v: Annotated[float, Field(ge=0, le=100)] = 0.0,
         current_limit_a: Annotated[float, Field(ge=0, le=10)] = 0.0,
-        ovp_enabled: bool = True, ovp_level_v: float = 12.0, ocp_enabled: bool = True,
+        ovp_enabled: bool = True, ovp_level_v: float = 5.5, ocp_enabled: bool = True,
     ) -> dict[str, Any]:
         """Configure the PSU (device_id defaults to exact inventory ID "psu"); inventory limits are enforced."""
         device_id = normalize_device_id(device_id, "psu")
@@ -823,7 +845,7 @@ def create_server(
 
     @mcp.tool()
     def psu_protection(device_id: Annotated[str, Field(min_length=1, description='Canonical device_id: "psu".')] = "psu", ovp_enabled: bool = True,
-                       ovp_level_v: float = 12.0, ocp_enabled: bool = True) -> dict[str, Any]:
+                       ovp_level_v: float = 5.5, ocp_enabled: bool = True) -> dict[str, Any]:
         """Configure overvoltage and overcurrent protection within inventory limits."""
         device_id = normalize_device_id(device_id, "psu")
         def run() -> dict[str, Any]:
@@ -1021,7 +1043,7 @@ def create_api_proxy_server(api_url: str | None = None) -> Any:
     @mcp.tool()
     def psu_configure(device_id: Annotated[str, Field(min_length=1, description='Exact inventory ID "psu"; aliases PSU-001 and E36103B are accepted.')]= "psu",
                       voltage_v: float = 0.0, current_limit_a: float = 0.0,
-                      ovp_enabled: bool = True, ovp_level_v: float = 12.0,
+                      ovp_enabled: bool = True, ovp_level_v: float = 5.5,
                       ocp_enabled: bool = True) -> dict[str, Any]:
         """Configure the PSU using canonical device_id "psu" (default)."""
         device_id = normalize_device_id(device_id, "psu")
@@ -1054,7 +1076,7 @@ def create_api_proxy_server(api_url: str | None = None) -> Any:
 
     @mcp.tool()
     def psu_protection(device_id: Annotated[str, Field(min_length=1, description='Canonical device_id: "psu".')]= "psu", ovp_enabled: bool = True,
-                       ovp_level_v: float = 12.0, ocp_enabled: bool = True) -> dict[str, Any]:
+                       ovp_level_v: float = 5.5, ocp_enabled: bool = True) -> dict[str, Any]:
         """Configure supply overvoltage and overcurrent protection."""
         device_id = normalize_device_id(device_id, "psu")
         encoded_id = quote(device_id, safe="")

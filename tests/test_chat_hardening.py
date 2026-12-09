@@ -217,12 +217,12 @@ def test_partial_psu_configure_keeps_unmentioned_settings(monkeypatch, tmp_path)
     api.runtime.broker.for_device("psu").state.update(
         {"voltage_v": 3.3, "current_limit_a": 0.25, "ovp_enabled": True, "ovp_level_v": 12.0, "ocp_enabled": True})
     result, _service = _run_chat(
-        monkeypatch, tmp_path, "Set the power supply current limit to 100 mA.",
-        [[("psu_configure", {"device_id": "psu", "current_limit_a": 0.1})]],
+        monkeypatch, tmp_path, "Set the power supply current limit to 40 mA.",
+        [[("psu_configure", {"device_id": "psu", "current_limit_a": 0.04})]],
     )
     call = result["tool_calls"][0]
     assert call["status"] == "ok"
-    assert call["args"]["voltage_v"] == 3.3 and call["args"]["current_limit_a"] == 0.1
+    assert call["args"]["voltage_v"] == 3.3 and call["args"]["current_limit_a"] == 0.04
 
 
 def test_instrument_named_in_prompt_but_never_used_gets_a_follow_up_round(monkeypatch, tmp_path):
@@ -349,7 +349,7 @@ def test_dropped_llm_connection_is_retried_but_timeouts_are_not():
 FOUR_INSTRUMENT_PROMPT = """Configure and check all four instruments (psu, fgen, dmm, and scope) safely:
 
     Ensure active source outputs are OFF first.
-    Set psu to 3.3 V with a 0.25 A current limit and keep output OFF.
+    Set psu to 3.3 V with a 0.05 A current limit and keep output OFF.
     Configure fgen for a 2 kHz, 1.5 Vpp sine wave with 0 V DC offset and High-Z load, and turn output ON.
     Configure dmm for DC voltage with numeric range_value 10 (no unit suffix) and take a reading.
     Set scope CH1 to 0.5 V/div DC coupling, timebase to 0.001 seconds per division, rising-edge trigger on CH1 at 0.5 V, and measure CH1 frequency and Vpp.
@@ -372,7 +372,7 @@ def test_steps_the_model_skips_are_completed_through_the_normal_safety_path(monk
     result, service = _run_chat(
         monkeypatch, tmp_path, FOUR_INSTRUMENT_PROMPT,
         [
-            [("psu_configure", {"device_id": "psu", "voltage_v": 3.3, "current_limit_a": 0.25}),
+            [("psu_configure", {"device_id": "psu", "voltage_v": 3.3, "current_limit_a": 0.05}),
              ("fgen_configure", {"device_id": "fgen", "channel": 1, "function": "SIN", "freq_hz": 2000,
                                  "vpp": 1.5, "offset_v": 0, "load": "High-Z"})],
             "",
@@ -426,7 +426,7 @@ def test_readings_are_retaken_after_a_late_source_enable(monkeypatch, tmp_path):
     result, _service = _run_chat(
         monkeypatch, tmp_path, FOUR_INSTRUMENT_PROMPT,
         [
-            [("psu_configure", {"device_id": "psu", "voltage_v": 3.3, "current_limit_a": 0.25}),
+            [("psu_configure", {"device_id": "psu", "voltage_v": 3.3, "current_limit_a": 0.05}),
              ("fgen_configure", {"device_id": "fgen", "channel": 1, "function": "SIN", "freq_hz": 2000,
                                  "vpp": 1.5, "offset_v": 0, "load": "High-Z"}),
              ("dmm_configure", {"device_id": "dmm", "function": "DCV", "range_value": 10}),
@@ -628,7 +628,7 @@ BACKTICK_FOUR_INSTRUMENT_PROMPT = FOUR_INSTRUMENT_PROMPT.replace(
 
 def test_psu_and_fgen_settings_are_parsed_from_the_four_instrument_prompt():
     for prompt in (FOUR_INSTRUMENT_PROMPT, BACKTICK_FOUR_INSTRUMENT_PROMPT):
-        assert api._requested_psu_settings(prompt) == {"voltage_v": 3.3, "current_limit_a": 0.25}, prompt
+        assert api._requested_psu_settings(prompt) == {"voltage_v": 3.3, "current_limit_a": 0.05}, prompt
         assert api._requested_fgen_settings(prompt) == {
             "function": "SIN", "freq_hz": 2000.0, "vpp": 1.5, "offset_v": 0.0, "load": "INF"}, prompt
     assert api._requested_psu_settings("Set the PSU to 5 V with OVP at 6 V and 100 mA limit") == {
@@ -655,9 +655,9 @@ def test_skipped_psu_and_fgen_configuration_is_done_before_the_output_is_enabled
     fgen = next(call for call in calls if call["tool"] == "fgen_configure")
     enable = next(call for call in calls if call["tool"] == "fgen_output" and call["args"].get("enabled"))
     assert psu["status"] == "ok", psu
-    assert psu["args"]["voltage_v"] == 3.3 and psu["args"]["current_limit_a"] == 0.25
+    assert psu["args"]["voltage_v"] == 3.3 and psu["args"]["current_limit_a"] == 0.05
     # Out-of-limit OVP copied from the instrument is clamped to the bench limit, not refused.
-    assert psu["args"]["ovp_level_v"] == 12.0
+    assert psu["args"]["ovp_level_v"] == 5.5
     assert fgen["status"] == "ok", fgen
     assert (fgen["args"]["freq_hz"], fgen["args"]["vpp"], fgen["args"]["load"]) == (2000.0, 1.5, "INF")
     assert enable["status"] == "ok"
@@ -697,11 +697,11 @@ def test_reply_lists_requested_changes_that_were_not_made(monkeypatch, tmp_path)
 def test_reply_says_which_requested_changes_were_not_made(monkeypatch, tmp_path):
     monkeypatch.setattr(api, "MAX_TOOL_CALLS", 1)
     result, _service = _run_chat(
-        monkeypatch, tmp_path, "Set the PSU to 3.3 V with a 0.25 A current limit, and set scope CH1 to 1 V/div.",
+        monkeypatch, tmp_path, "Set the PSU to 3.3 V with a 0.05 A current limit, and set scope CH1 to 1 V/div.",
         [[("scope_set_channel", {"channel": 1, "scale_v": 1.0})]],
         final_text="The requested operations are complete.",
     )
-    assert "Not done" in result["reply"] and "psu_configure(voltage_v=3.3, current_limit_a=0.25)" in result["reply"]
+    assert "Not done" in result["reply"] and "psu_configure(voltage_v=3.3, current_limit_a=0.05)" in result["reply"]
 
 
 def test_other_active_sources_off_then_psu_on_is_authorized():
@@ -765,22 +765,22 @@ def test_all_off_turns_gen_out_off_without_reprogramming_it(monkeypatch, tmp_pat
 
 def test_psu_field_the_user_did_not_mention_is_not_changed(monkeypatch, tmp_path):
     api.runtime.broker.for_device("psu").state.update(
-        {"voltage_v": 3.3, "current_limit_a": 0.25, "ovp_enabled": True, "ovp_level_v": 12.0, "ocp_enabled": True})
+        {"voltage_v": 3.3, "current_limit_a": 0.05, "ovp_enabled": True, "ovp_level_v": 5.5, "ocp_enabled": True})
     result, _service = _run_chat(
         monkeypatch, tmp_path, "Set the PSU to 5 V.",
-        [[("psu_configure", {"device_id": "psu", "voltage_v": 5.0, "current_limit_a": 0.1})]],
+        [[("psu_configure", {"device_id": "psu", "voltage_v": 5.0, "current_limit_a": 0.02})]],
     )
     call = next(call for call in result["tool_calls"] if call["tool"] == "psu_configure")
     assert call["status"] == "ok"
-    assert call["args"]["voltage_v"] == 5.0 and call["args"]["current_limit_a"] == 0.25
+    assert call["args"]["voltage_v"] == 5.0 and call["args"]["current_limit_a"] == 0.05
     # Both mentioned: both applied.
-    api.runtime.broker.for_device("psu").state.update({"voltage_v": 3.3, "current_limit_a": 0.25})
+    api.runtime.broker.for_device("psu").state.update({"voltage_v": 3.3, "current_limit_a": 0.05})
     result, _service = _run_chat(
-        monkeypatch, tmp_path, "Set the PSU to 5 V with a 100 mA current limit.",
-        [[("psu_configure", {"device_id": "psu", "voltage_v": 5.0, "current_limit_a": 0.1})]],
+        monkeypatch, tmp_path, "Set the PSU to 5 V with a 20 mA current limit.",
+        [[("psu_configure", {"device_id": "psu", "voltage_v": 5.0, "current_limit_a": 0.02})]],
     )
     call = next(call for call in result["tool_calls"] if call["tool"] == "psu_configure")
-    assert call["args"]["voltage_v"] == 5.0 and call["args"]["current_limit_a"] == 0.1
+    assert call["args"]["voltage_v"] == 5.0 and call["args"]["current_limit_a"] == 0.02
 
 
 def test_partial_dmm_configure_keeps_function_and_nplc(monkeypatch, tmp_path):

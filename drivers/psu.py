@@ -22,7 +22,7 @@ class PowerSupplyDriver:
                 pass
             raise ConnectionError(f"Could not configure PSU VISA session {resource!r}: {exc}") from exc
         self._closed = False
-        self.settings: dict[str, Any] = {"ovp_enabled": True, "ovp_level_v": 12.0, "ocp_enabled": True}
+        self.settings: dict[str, Any] = {"ovp_enabled": True, "ovp_level_v": 5.5, "ocp_enabled": True}
         try:
             self.inst.write(":OUTP OFF")
             self._assert_no_errors()
@@ -55,7 +55,7 @@ class PowerSupplyDriver:
         raise RuntimeError("PSU error queue did not drain after 20 entries")
 
     def configure(self, voltage_v: float, current_limit_a: float, ovp_enabled: bool = True,
-                  ovp_level_v: float = 12.0, ocp_enabled: bool = True) -> dict[str, Any]:
+                  ovp_level_v: float = 5.5, ocp_enabled: bool = True) -> dict[str, Any]:
         try:
             self.inst.write(":OUTP OFF")
             self.inst.write(f":SOUR:VOLT {float(voltage_v):.9g}")

@@ -131,7 +131,7 @@ export default function MultiInstrumentPanel({ device }: Props) {
     }
     if (/overvoltage protection must be enabled/i.test(error)) {
       return { label: 'Turn OVP on', action: async () => {
-        const result = await send(`${api}/protection`, 'POST', { ovp_enabled: true, ovp_level_v: ovpLevel, ocp_enabled: ocpEnabled })
+        const result = await send(`${api}/protection`, 'POST', { ovp_enabled: true, ovp_level_v: Math.min(ovpLevel, maxOvp), ocp_enabled: ocpEnabled })
         setOvpEnabled(true)
         return result
       } }

@@ -1061,7 +1061,7 @@ class PsuConfigureRequest(BaseModel):
     voltage_v: float
     current_limit_a: float
     ovp_enabled: bool = True
-    ovp_level_v: float = 12.0
+    ovp_level_v: float = 5.5
     ocp_enabled: bool = True
 
 
