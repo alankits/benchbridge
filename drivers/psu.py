@@ -75,6 +75,12 @@ class PowerSupplyDriver:
             finally:
                 raise
 
+    def set_voltage(self, voltage_v: float) -> dict[str, Any]:
+        """Change the setpoint without switching the output (used by sweeps)."""
+        self.inst.write(f":SOUR:VOLT {float(voltage_v):.9g}")
+        self._assert_no_errors()
+        return {"voltage_v": float(self.inst.query(":SOUR:VOLT?"))}
+
     def set_output(self, enabled: bool) -> dict[str, Any]:
         self.inst.write(":OUTP ON" if enabled else ":OUTP OFF")
         state = str(self.inst.query(":OUTP?")).strip().upper() in {"1", "ON"}

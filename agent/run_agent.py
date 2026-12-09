@@ -31,7 +31,7 @@ EXPECTED_TOOLS = {
     "scope_fft", "scope_cursors", "scope_setup_slot", "bench_devices",
     "psu_configure", "psu_output", "psu_measure", "psu_state", "psu_protection", "psu_clear_error",
     "fgen_configure", "fgen_output", "fgen_state", "dmm_configure", "dmm_read", "dmm_state",
-    "all_off", "dmm_run",
+    "all_off", "dmm_run", "run_iv_sweep", "run_freq_sweep",
 }
 
 SYSTEM_PROMPT = """You are an electronics bench characterization agent.
@@ -215,6 +215,22 @@ def compact_tool_payload(name: str, payload: Any) -> Any:
     """Keep bulky waveform samples out of the model's conversation history."""
     if name == "scope_waveform" and isinstance(payload, dict):
         return {key: value for key, value in payload.items() if key not in {"time_s", "voltage_v"}}
+    if name in {"run_iv_sweep", "run_freq_sweep"} and isinstance(payload, dict):
+        data = payload.get("data", payload)
+        points = data.get("points") if isinstance(data, dict) else None
+        if isinstance(points, list):
+            def short(value: Any) -> Any:
+                return float(f"{value:.4g}") if isinstance(value, float) else value
+            keys = (("set_v", "device_v", "current_a", "regulation") if name == "run_iv_sweep"
+                    else ("freq_hz", "vin_vpp", "vout_vpp", "gain_db", "phase_deg"))
+            compact = {key: value for key, value in payload.items() if key not in {"data", "points"}}
+            compact_data = {key: value for key, value in data.items() if key != "points"}
+            compact_data["columns"] = list(keys)
+            compact_data["rows"] = [[short(point.get(key)) for key in keys] for point in points]
+            if "data" in payload:
+                compact["data"] = compact_data
+                return compact
+            return {**compact, **compact_data}
     return payload
 
 

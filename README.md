@@ -106,6 +106,15 @@ Safety is enforced by the server, not by the prompt. A request outside the limit
 - **Watchdog.** `web/start.sh` also runs `safety/watchdog.py` as its own process. If the API stops answering `/api/health` for 2.5 s (crash or hang), the watchdog connects to the instruments itself and switches every source output off (tested on the bench: about 3 s). It does the same when the bench is stopped. It uses the raw SCPI socket (port 5025) first, because the E36103B accepts only one VXI-11 link and a hung server may still hold it.
 - **Refusal cap.** After 3 safety refusals in one chat turn, the agent stops calling tools and reports.
 
+**Skills.** Two standard procedures run as one tool call each (BenchChat uses them when you ask to identify a part, or for a frequency response / cutoff):
+
+- `run_iv_sweep` (`POST /api/v1/skills/iv_sweep`): steps the PSU (default 0 V to the limit in 0.1 V steps, current limit at the bench limit), reads PSU current and DMM voltage, switches the output off, and fits the curve: resistance through zero, fit residual, knee voltage at 1 mA, whether the current limit was reached.
+- `run_freq_sweep` (`POST /api/v1/skills/freq_sweep`): sweeps a sine on generator CH1 (default 10 Hz to 100 kHz, 5 points per decade, 1 Vpp), measures Vpp on scope CH1 (input) and CH2 (output) and the CH2 phase, switches the output off, restores the scope's timebase and V/div, and reports peak, -3 dB points, Q and a filter-type guess.
+
+Both save a plot in `data/plots/` (stored with the call in the audit data), stay inside the limits and interlocks, and say so when the wiring is missing (DMM not across the part, generator not on CH1) instead of reporting a wrong number.
+
+**Simulated parts.** With `BENCH_SIM_DUT` set, the simulator wires a part the way the plan wires a slot (generator → CH1 → part → CH2; PSU → part with the DMM across it): `resistor_1k`, `diode_1n4148`, `led_red`, `led_blue`, `zener_2v7_reverse`, `open`, `rc_lowpass`, `rlc_bandpass`, the slot-6 faults `rc_fault_cap_open`, `rc_fault_r16k`, `rc_fault_c200n`, `rc_fault_load100`, or `mystery` (a random two-terminal part; seed with `BENCH_SIM_SEED`). Example: `BENCH_SIM_DUT=mystery ./web/start.sh sim`. Values get 0.5 % noise.
+
 **DMM run/stop.** Continuous DMM readings (one per second) run in the backend, so the portal's **RUN / STOP** button and BenchChat ("start/stop running the DMM", tool `dmm_run`) control the same switch. Scope Run/Stop from chat needs the scope named, so a DMM request never stops the scope.
 
 When the portal refuses an action because of an interlock, the message has a one-click remedy next to it: **Switch DMM to DCV**, **Turn OVP on**, or **Turn all source outputs off**. The **Issues & Interlocks** panel shows the active rules and any conflicts.

@@ -1,5 +1,7 @@
 """Deterministic simulator for a single-output Keysight DC supply."""
 
+from .bench_model import BENCH
+
 
 class SimPowerSupplyDriver:
     def __init__(self) -> None:
@@ -10,6 +12,7 @@ class SimPowerSupplyDriver:
         self.ovp_level_v = 5.5
         self.ocp_enabled = True
         self.error_active = False
+        BENCH.psu = self
 
     def identity(self) -> str:
         return "KEYSIGHT TECHNOLOGIES,E36103B,SIMPSU001,SIM-1.0"
@@ -27,7 +30,14 @@ class SimPowerSupplyDriver:
         self.output_enabled = bool(enabled)
         return {"output_enabled": self.output_enabled}
 
+    def set_voltage(self, voltage_v: float) -> dict[str, float]:
+        """Change the setpoint without switching the output (used by sweeps)."""
+        self.voltage_v = float(voltage_v)
+        return {"voltage_v": self.voltage_v}
+
     def measure(self) -> dict[str, float | str]:
+        if BENCH.active:
+            return BENCH.psu_measure(self.voltage_v, self.current_limit_a, self.output_enabled)
         voltage = self.voltage_v if self.output_enabled else 0.0
         current = min(voltage / 100.0, self.current_limit_a) if self.output_enabled else 0.0
         return {"measured_voltage_v": voltage, "measured_current_a": current,

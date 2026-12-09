@@ -7,6 +7,7 @@ import atexit
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -37,7 +38,7 @@ EXPECTED_TOOLS = {
     "scope_fft", "scope_cursors", "scope_setup_slot", "bench_devices",
     "psu_configure", "psu_output", "psu_measure", "psu_state", "psu_protection", "psu_clear_error",
     "fgen_configure", "fgen_output", "fgen_state", "dmm_configure", "dmm_read", "dmm_state",
-    "all_off", "dmm_run",
+    "all_off", "dmm_run", "run_iv_sweep", "run_freq_sweep",
 }
 
 
@@ -144,6 +145,8 @@ class BenchService:
     dmm_state: Callable[[str], dict[str, Any]]
     all_off: Callable[[], dict[str, Any]]
     dmm_run: Callable[..., dict[str, Any]]
+    run_iv_sweep: Callable[..., dict[str, Any]]
+    run_freq_sweep: Callable[..., dict[str, Any]]
     device_drivers: dict[str, Any]
 
     def close(self) -> None:
@@ -822,6 +825,244 @@ def create_server(
             return result
         return record("all_off", {"device_id": "system"}, run, device_id="system")
 
+    def _save_plot(kind: str, draw: Callable[[Any], None]) -> str | None:
+        """Save a sweep plot under data/plots; a plotting failure never fails the sweep."""
+        try:
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+            plot_dir = Path(os.environ.get("BENCH_PLOT_DIR", "data/plots"))
+            plot_dir.mkdir(parents=True, exist_ok=True)
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+            path = plot_dir / f"run_{run_id}_{kind}_{timestamp}.png"
+            figure = plt.figure(figsize=(7, 4.5), dpi=110)
+            try:
+                draw(figure)
+                figure.tight_layout()
+                figure.savefig(path)
+            finally:
+                plt.close(figure)
+            return str(path)
+        except Exception:
+            return None
+
+    def _pause(seconds: float) -> None:
+        if backend == "hardware" and seconds > 0:
+            time.sleep(seconds)
+
+    @mcp.tool()
+    def run_iv_sweep(
+        start_v: Annotated[float, Field(ge=0, description="First PSU voltage, volts")] = 0.0,
+        stop_v: Annotated[float | None, Field(description="Last PSU voltage, volts; default the PSU limit")] = None,
+        step_v: Annotated[float, Field(gt=0, description="Voltage step, volts")] = 0.1,
+        current_limit_a: Annotated[float | None, Field(description="PSU current limit, amps; default the limit")] = None,
+        settle_s: Annotated[float, Field(ge=0, le=2)] = 0.1,
+        use_dmm: bool = True,
+    ) -> dict[str, Any]:
+        """Skill: I-V sweep of the two-terminal part on the PSU. Steps the PSU voltage, reads PSU current and
+        DMM voltage at each step, switches the output off at the end, and fits the curve
+        (resistance, knee voltage). Returns the table, the analysis and a plot path."""
+        def run() -> dict[str, Any]:
+            limits = device_limits("psu", "psu")
+            stop = limits["max_voltage_v"] if stop_v is None else float(stop_v)
+            limit_a = limits["max_current_limit_a"] if current_limit_a is None else float(current_limit_a)
+            validator.validate_psu(limits, stop, limit_a, limits["max_ovp_v"])
+            validator.validate_psu(limits, start_v, limit_a, limits["max_ovp_v"])
+            from skills.analysis import analyse_iv, linear_steps
+            steps = linear_steps(float(start_v), stop, float(step_v))
+            if len(steps) > 201:
+                raise SafetyRefusalError(f"I-V sweep would take {len(steps)} points; use at most 201 (larger step_v)")
+            psu_driver = get_device_driver("psu", "psu")
+            dmm_driver = None
+            if use_dmm and device_by_id.get("dmm", {}).get("enabled", False):
+                dmm_driver = get_device_driver("dmm", "dmm")
+                dmm_state = dmm_driver.read_state()
+                if dmm_state.get("function") != "DCV":
+                    raise SafetyRefusalError("I-V sweep needs the DMM in DC voltage mode; switch it to DCV or use use_dmm=false")
+            points: list[dict[str, Any]] = []
+            with source_interlock:
+                require_no_active_source("psu")
+                with device_locks.setdefault("psu", RLock()):
+                    device_states["psu"].update(psu_driver.configure(steps[0], limit_a, True, limits["max_ovp_v"], True))
+                    try:
+                        device_states["psu"].update(psu_driver.set_output(True))
+                        for set_v in steps:
+                            psu_driver.set_voltage(set_v)
+                            _pause(settle_s)
+                            reading = psu_driver.measure()
+                            dmm_v = None
+                            if dmm_driver is not None:
+                                with device_locks.setdefault("dmm", RLock()):
+                                    dmm_v = dmm_driver.read().get("value")
+                            psu_v = reading.get("measured_voltage_v")
+                            points.append({
+                                "set_v": set_v, "psu_v": psu_v, "dmm_v": dmm_v,
+                                "device_v": dmm_v if dmm_v is not None else psu_v,
+                                "current_a": reading.get("measured_current_a"),
+                                "regulation": reading.get("regulation"),
+                            })
+                    finally:
+                        device_states["psu"].update(psu_driver.set_output(False))
+                        try:
+                            device_states["psu"].update(psu_driver.set_voltage(0.0))
+                        except Exception:
+                            pass
+            warnings: list[str] = []
+            powered = [p for p in points if p["psu_v"] is not None and p["psu_v"] > 0.2 and p["dmm_v"] is not None]
+            if powered and all(abs(p["dmm_v"] - p["psu_v"]) > max(0.05, 0.1 * p["psu_v"]) for p in powered):
+                # With no series resistor the DMM must read the PSU terminal voltage.
+                warnings.append(f"DMM read {powered[-1]['dmm_v']:.3g} V while the PSU was at {powered[-1]['psu_v']:.3g} V: "
+                                "the DMM is not connected across the part (cables C4/C5). Used the PSU readback instead.")
+                for point in points:
+                    point["device_v"] = point["psu_v"]
+            analysis = analyse_iv(points)
+            analysis["warnings"] = warnings
+
+            def draw(figure: Any) -> None:
+                axis = figure.add_subplot(1, 1, 1)
+                axis.plot([p["device_v"] or 0.0 for p in points], [(p["current_a"] or 0.0) * 1000 for p in points], "o-")
+                axis.set_xlabel("Device voltage (V)")
+                axis.set_ylabel("Current (mA)")
+                axis.set_title(f"I-V sweep: {analysis['summary']}", fontsize=9)
+                axis.grid(True, alpha=0.3)
+
+            return {"points": points, "analysis": analysis, "current_limit_a": limit_a,
+                    "plot_path": _save_plot("iv", draw)}
+
+        def after(call_id: int, result: dict[str, Any]) -> None:
+            if result.get("plot_path"):
+                store.log_artifact(call_id, str(result["plot_path"]))
+            if result["analysis"].get("linear_fit_ohm") is not None:
+                store.log_measurement(call_id, "psu", "iv_linear_fit", float(result["analysis"]["linear_fit_ohm"]),
+                                      "ohm", {"points": len(result["points"])})
+
+        return record("run_iv_sweep", {"start_v": start_v, "stop_v": stop_v, "step_v": step_v,
+                                       "current_limit_a": current_limit_a, "settle_s": settle_s, "use_dmm": use_dmm},
+                      run, after_success=after, device_id="psu")
+
+    @mcp.tool()
+    def run_freq_sweep(
+        start_hz: Annotated[float, Field(gt=0)] = 10.0,
+        stop_hz: Annotated[float, Field(gt=0)] = 100000.0,
+        points_per_decade: Annotated[int, Field(ge=1, le=20)] = 5,
+        vpp: Annotated[float, Field(gt=0)] = 1.0,
+        settle_s: Annotated[float, Field(ge=0, le=5)] = 0.2,
+    ) -> dict[str, Any]:
+        """Skill: frequency response of the network between scope CH1 (input) and CH2 (output). Drives a sine
+        from function generator CH1 (0 V offset, High-Z), measures Vpp on CH1 and CH2 and the CH2 phase at
+        each frequency, switches the output off at the end, and finds the peak, -3 dB points and filter type.
+        Returns the table, the analysis and a plot path."""
+        def run() -> dict[str, Any]:
+            limits = device_limits("fgen", "fgen")
+            for frequency in (start_hz, stop_hz):
+                validator.validate_fgen(limits, "SIN", frequency, vpp, 0.0, "INF")
+            from skills.analysis import analyse_frequency_response, log_spaced_frequencies
+            frequencies = log_spaced_frequencies(float(start_hz), float(stop_hz), int(points_per_decade))
+            if len(frequencies) > 61:
+                raise SafetyRefusalError(f"Frequency sweep would take {len(frequencies)} points; use at most 61")
+            scope_limits = validator.get_limits()["scope"]
+            fgen_driver = get_device_driver("fgen", "fgen")
+            channels = shadow_state.get("channels", {})
+            saved = {"timebase_s": shadow_state.get("timebase_s"),
+                     "scales": {ch: (channels.get(ch) or {}).get("scale_v") for ch in (1, 2)}}
+            probes = {ch: float((channels.get(ch) or {}).get("probe") or 10.0) for ch in (1, 2)}
+            min_scale = {ch: max(scope_limits["min_vdiv"], 0.0005 * probes[ch]) for ch in (1, 2)}
+            max_scale = {ch: min(scope_limits["max_vdiv"], 10.0 * probes[ch]) for ch in (1, 2)}
+
+            def measure(channel: int, quantity: str) -> float | None:
+                return scope.measure(channel, quantity).get("value")
+
+            def set_scale(channel: int, scale: float) -> float:
+                scale = min(max(scale, min_scale[channel]), max_scale[channel])
+                scope.set_channel(channel, scale_v=scale, enabled=True)
+                return scale
+
+            points: list[dict[str, Any]] = []
+            with source_interlock:
+                require_no_active_source("fgen")
+                with device_locks.setdefault("fgen", RLock()), device_locks.setdefault(primary_device_id, RLock()):
+                    device_states["fgen"].update(fgen_driver.configure("SIN", frequencies[0], vpp, 0.0, "INF", 1))
+                    try:
+                        device_states["fgen"].update(fgen_driver.set_output(True, 1))
+                        scale_in = set_scale(1, vpp / 6.0)
+                        scale_out = set_scale(2, vpp / 6.0)
+                        for frequency in frequencies:
+                            fgen_driver.set_frequency(frequency, 1)
+                            timebase = min(max(3.0 / (10.0 * frequency), scope_limits["min_timebase_s"]),
+                                           scope_limits["max_timebase_s"])
+                            scope.set_timebase(timebase)
+                            wait = max(settle_s, 12.0 * timebase)
+                            _pause(wait)
+                            v_in = measure(1, "vpp")
+                            v_out = measure(2, "vpp")
+                            for _attempt in range(3):           # keep CH2 on screen and readable
+                                if v_out is None or v_out > 7.0 * scale_out:
+                                    if scale_out >= max_scale[2]:
+                                        break
+                                    scale_out = set_scale(2, scale_out * 4.0)
+                                elif v_out < 2.0 * scale_out and scale_out > min_scale[2]:
+                                    scale_out = set_scale(2, v_out / 6.0)
+                                else:
+                                    break
+                                _pause(wait)
+                                v_out = measure(2, "vpp")
+                            input_ok = v_in is not None and v_in >= 0.5 * vpp
+                            phase = measure(2, "phase") if v_out and input_ok else None
+                            gain = v_out / v_in if input_ok and v_out is not None else None
+                            points.append({
+                                "freq_hz": frequency, "vin_vpp": v_in, "vout_vpp": v_out, "gain": gain,
+                                "gain_db": 20 * math.log10(gain) if gain else None, "phase_deg": phase,
+                                "input_ok": input_ok,
+                            })
+                    finally:
+                        device_states["fgen"].update(fgen_driver.set_output(False, 1))
+                        try:
+                            if saved["timebase_s"]:
+                                shadow_state["timebase_s"] = scope.set_timebase(float(saved["timebase_s"]))["timebase_s"]
+                            for ch, scale in saved["scales"].items():
+                                if scale:
+                                    scope.set_channel(ch, scale_v=float(scale))
+                        except Exception:
+                            pass
+            analysis = analyse_frequency_response(points)
+            missing_input = [p for p in points if not p["input_ok"]]
+            analysis["warnings"] = ([
+                f"Scope CH1 saw {missing_input[0]['vin_vpp'] if missing_input[0]['vin_vpp'] is not None else 'no'} Vpp "
+                f"instead of about {vpp:g} Vpp at {len(missing_input)} of {len(points)} frequencies: generator CH1 is not "
+                "connected to scope CH1 (cable C3/C6). Gain was not computed for those points."
+            ] if missing_input else [])
+            if missing_input:
+                analysis["summary"] = "not determined: " + analysis["warnings"][0]
+
+            def draw(figure: Any) -> None:
+                gain_axis = figure.add_subplot(2, 1, 1)
+                valid = [p for p in points if p["gain_db"] is not None]
+                gain_axis.semilogx([p["freq_hz"] for p in valid], [p["gain_db"] for p in valid], "o-")
+                gain_axis.set_ylabel("Gain (dB)")
+                gain_axis.set_title(f"Frequency sweep: {analysis['summary'].split(' (')[0]}", fontsize=9)
+                gain_axis.grid(True, which="both", alpha=0.3)
+                phase_axis = figure.add_subplot(2, 1, 2, sharex=gain_axis)
+                with_phase = [p for p in points if p["phase_deg"] is not None]
+                phase_axis.semilogx([p["freq_hz"] for p in with_phase], [p["phase_deg"] for p in with_phase], "o-")
+                phase_axis.set_xlabel("Frequency (Hz)")
+                phase_axis.set_ylabel("CH2 phase (deg)")
+                phase_axis.grid(True, which="both", alpha=0.3)
+
+            return {"points": points, "analysis": analysis, "vpp": vpp, "plot_path": _save_plot("freq", draw)}
+
+        def after(call_id: int, result: dict[str, Any]) -> None:
+            if result.get("plot_path"):
+                store.log_artifact(call_id, str(result["plot_path"]))
+            analysis = result["analysis"]
+            for key in ("upper_3db_hz", "lower_3db_hz", "peak_freq_hz"):
+                if analysis.get(key) is not None:
+                    store.log_measurement(call_id, primary_device_id, key, float(analysis[key]), "Hz",
+                                          {"points": len(result["points"]), "vpp": result["vpp"]})
+
+        return record("run_freq_sweep", {"start_hz": start_hz, "stop_hz": stop_hz,
+                                         "points_per_decade": points_per_decade, "vpp": vpp, "settle_s": settle_s},
+                      run, after_success=after, device_id="fgen")
+
     @mcp.tool()
     def dmm_run(
         device_id: Annotated[str, Field(min_length=1, description='Canonical device_id: "dmm".')] = "dmm",
@@ -1039,7 +1280,7 @@ def create_server(
         scope_fft, scope_cursors, scope_setup_slot,
         bench_devices, psu_configure, psu_output, psu_measure, psu_state, psu_protection, psu_clear_error,
         fgen_configure, fgen_output, fgen_state, dmm_configure, dmm_read, dmm_state,
-        all_off, dmm_run,
+        all_off, dmm_run, run_iv_sweep, run_freq_sweep,
         device_drivers,
     )
     return service
@@ -1107,6 +1348,22 @@ def create_api_proxy_server(api_url: str | None = None) -> Any:
         device_id = normalize_device_id(device_id, "dmm")
         encoded_id = quote(device_id, safe="")
         return forward("dmm_run", "POST", f"/api/v1/dmm/{encoded_id}/run", {"running": running})
+
+    @mcp.tool()
+    def run_iv_sweep(start_v: float = 0.0, stop_v: float | None = None, step_v: float = 0.1,
+                     current_limit_a: float | None = None, settle_s: float = 0.1, use_dmm: bool = True) -> dict[str, Any]:
+        """Skill: I-V sweep of the two-terminal part on the PSU, with fit (resistance, knee). Output off at the end."""
+        return forward("run_iv_sweep", "POST", "/api/v1/skills/iv_sweep", {
+            "start_v": start_v, "stop_v": stop_v, "step_v": step_v, "current_limit_a": current_limit_a,
+            "settle_s": settle_s, "use_dmm": use_dmm})
+
+    @mcp.tool()
+    def run_freq_sweep(start_hz: float = 10.0, stop_hz: float = 100000.0, points_per_decade: int = 5,
+                       vpp: float = 1.0, settle_s: float = 0.2) -> dict[str, Any]:
+        """Skill: gain and phase from scope CH1 (input) to CH2 (output) while the generator sweeps a sine."""
+        return forward("run_freq_sweep", "POST", "/api/v1/skills/freq_sweep", {
+            "start_hz": start_hz, "stop_hz": stop_hz, "points_per_decade": points_per_decade,
+            "vpp": vpp, "settle_s": settle_s})
 
     @mcp.tool()
     def psu_configure(device_id: Annotated[str, Field(min_length=1, description='Exact inventory ID "psu"; aliases PSU-001 and E36103B are accepted.')]= "psu",

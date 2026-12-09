@@ -2,6 +2,8 @@
 
 from typing import Any
 
+from .bench_model import BENCH
+
 
 class SimFunctionGeneratorDriver:
     def __init__(self) -> None:
@@ -10,6 +12,7 @@ class SimFunctionGeneratorDriver:
                                    "duty_cycle": 50.0, "load": "INF",
                                    "channel_output_enabled": False}
                          for channel in (1, 2)}
+        BENCH.fgen = self
 
     @property
     def output_enabled(self) -> bool:
@@ -34,6 +37,13 @@ class SimFunctionGeneratorDriver:
                                        "phase_deg": float(phase_deg), "duty_cycle": float(duty_cycle),
                                        "load": output_load, "channel_output_enabled": False})
         return self.read_state(channel)
+
+    def set_frequency(self, freq_hz: float, channel: int = 1) -> dict[str, Any]:
+        """Change only the frequency, output left as it is (used by sweeps)."""
+        if channel not in (1, 2):
+            raise ValueError("33522B channel must be 1 or 2")
+        self.channels[channel]["freq_hz"] = float(freq_hz)
+        return {"channel": channel, "freq_hz": float(freq_hz)}
 
     def set_output(self, enabled: bool, channel: int = 1) -> dict[str, Any]:
         if channel not in (1, 2):

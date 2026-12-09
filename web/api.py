@@ -536,6 +536,19 @@ _ALL_OFF_WORDS = re.compile(
     r"|\b(?:kill|cut)\s+(?:all\s+)?(?:the\s+)?(?:outputs?|power)\b",
     re.IGNORECASE,
 )
+_IV_SWEEP_WORDS = re.compile(
+    r"\b(?:i[\s/-]?v|current[\s-]+voltage)\b.{0,25}\b(?:sweep|curve|characteristic|plot)"
+    r"|\bidentify\b.{0,50}\b(?:part|component|device|unknown)\b|\bwhat\s+(?:part|component)\b"
+    r"|\bsweep\b.{0,40}\b(?:psu|power\s+supply|supply\s+voltage)\b|\brun_iv_sweep\b",
+    re.IGNORECASE,
+)
+_FREQ_SWEEP_WORDS = re.compile(
+    r"\b(?:frequency|freq)[\s-]+(?:sweep|response)\b|\bbode\b|\bcut[\s-]?off\b|\bgain\s+and\s+phase\b"
+    r"|\b(?:filter|network)\b.{0,50}\b(?:type|characteri[sz]\w*|response|fault|defect\w*)\b"
+    r"|\bcharacteri[sz]\w*\b.{0,50}\b(?:filter|network)\b|\bsweep\b.{0,40}\b(?:generator|fgen|frequency|hz)\b"
+    r"|\brun_freq_sweep\b",
+    re.IGNORECASE,
+)
 _DMM_RUN_WORDS = r"\b(?:run\w*|start\w*|resume|continuous\w*|keep\s+reading|live\s+readings?)\b"
 _DMM_STOP_WORDS = r"\b(?:stop\w*|pause\w*|halt\w*|freeze)\b"
 
@@ -749,6 +762,10 @@ def _change_summary(calls: list[dict[str, Any]]) -> str:
                     f"output {'ON' if args.get('enabled') else 'OFF'}")
         elif tool == "all_off":
             text = "All source outputs OFF (PSU, FGEN CH1 and CH2, scope Gen Out)"
+        elif tool == "run_iv_sweep":
+            text = "I-V sweep on the PSU (output OFF at the end)"
+        elif tool == "run_freq_sweep":
+            text = "Frequency sweep on FGEN CH1 (output OFF at the end, scope timebase and V/div restored)"
         elif tool == "dmm_run":
             text = f"DMM continuous readings {'started' if args.get('running') else 'stopped'}"
         elif tool in _MUTATING_TOOLS:
@@ -784,6 +801,7 @@ _MUTATING_TOOLS = {
     "scope_set_timebase", "scope_set_channel", "scope_set_trigger", "scope_set_horizontal_position",
     "psu_configure", "psu_output", "psu_protection", "psu_clear_error",
     "fgen_configure", "fgen_output", "dmm_configure", "all_off", "dmm_run",
+    "run_iv_sweep", "run_freq_sweep",
 }
 
 
@@ -894,6 +912,10 @@ def _user_authorized_control(tool: str, arguments: dict[str, Any], message: str)
     if tool == "all_off":
         # Only ever switches outputs off.
         return bool(_ALL_SOURCES_OFF.search(text) or _ALL_OFF_WORDS.search(text))
+    if tool == "run_iv_sweep":
+        return bool(_IV_SWEEP_WORDS.search(text))
+    if tool == "run_freq_sweep":
+        return bool(_FREQ_SWEEP_WORDS.search(text))
     if tool == "dmm_run":
         dmm_text = " ".join(clause for clause, _actionable in _device_clauses(text, "dmm"))
         if not dmm_text or re.search(_QUESTION_WORDS, dmm_text) and not re.search(_DMM_RUN_WORDS, dmm_text):
@@ -1243,6 +1265,23 @@ class Runtime:
             if isinstance(data.get("wgen"), dict):
                 state["wgen"].update(data["wgen"])
             asyncio.create_task(self.broadcast_state())
+            return
+        if name == "run_iv_sweep" and "psu" in self.broker.devices:
+            self.broker.for_device("psu").state.update({
+                "output_enabled": False, "voltage_v": 0.0,
+                "current_limit_a": data.get("current_limit_a", self.broker.for_device("psu").state.get("current_limit_a"))})
+            asyncio.create_task(self.broadcast_state("psu"))
+            return
+        if name == "run_freq_sweep" and "fgen" in self.broker.devices:
+            fgen_state = self.broker.for_device("fgen").state
+            channels = fgen_state.setdefault("channels", {})
+            channel_one = channels.setdefault(1, {}) if 1 in channels or "1" not in channels else channels["1"]
+            last = (data.get("points") or [{}])[-1]
+            channel_one.update({"channel_output_enabled": False, "function": "SIN", "vpp": data.get("vpp"),
+                                "offset_v": 0.0, "load": "INF", "freq_hz": last.get("freq_hz")})
+            fgen_state["output_enabled"] = any(bool(item.get("channel_output_enabled"))
+                                               for item in channels.values() if isinstance(item, dict))
+            asyncio.create_task(self.broadcast_state("fgen"))
             return
         if name == "dmm_run":
             device = self.broker.for_device(str(args["device_id"]))
@@ -2649,6 +2688,33 @@ class DmmRunRequest(BaseModel):
 @app.post("/api/v1/dmm/{device_id}/run")
 async def dmm_run(device_id: str, request: DmmRunRequest) -> dict[str, Any]:
     return await runtime.scope_tool("dmm_run", {"device_id": device_id, **request.model_dump()}, "api")
+
+
+class IvSweepRequest(BaseModel):
+    start_v: float = Field(default=0.0, ge=0)
+    stop_v: float | None = None
+    step_v: float = Field(default=0.1, gt=0)
+    current_limit_a: float | None = None
+    settle_s: float = Field(default=0.1, ge=0, le=2)
+    use_dmm: bool = True
+
+
+class FreqSweepRequest(BaseModel):
+    start_hz: float = Field(default=10.0, gt=0)
+    stop_hz: float = Field(default=100000.0, gt=0)
+    points_per_decade: int = Field(default=5, ge=1, le=20)
+    vpp: float = Field(default=1.0, gt=0)
+    settle_s: float = Field(default=0.2, ge=0, le=5)
+
+
+@app.post("/api/v1/skills/iv_sweep")
+async def skill_iv_sweep(request: IvSweepRequest) -> dict[str, Any]:
+    return await runtime.scope_tool("run_iv_sweep", request.model_dump(), "api")
+
+
+@app.post("/api/v1/skills/freq_sweep")
+async def skill_freq_sweep(request: FreqSweepRequest) -> dict[str, Any]:
+    return await runtime.scope_tool("run_freq_sweep", request.model_dump(), "api")
 
 
 @app.post("/api/v1/bench/all_off")

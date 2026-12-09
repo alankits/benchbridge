@@ -10,6 +10,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
+from .bench_model import BENCH
+
 
 class SimScopeDriver:
     """Simulate a DSOX1204G connected to a 1 kHz probe-comp signal."""
@@ -41,6 +43,7 @@ class SimScopeDriver:
         self.display_clear_count = 0
         self.force_trigger_count = 0
         self.active_measurements: list[tuple[int, str]] = []
+        BENCH.scope = self
 
     def __enter__(self) -> "SimScopeDriver":
         return self
@@ -65,7 +68,19 @@ class SimScopeDriver:
             raise ValueError("points must be positive")
         time_s = np.linspace(0.0, 10.0 * self.timebase_s, points, endpoint=False)
         rng = np.random.default_rng()
-        if channel == 1:
+        bench_signal = BENCH.channel_signal(channel) if BENCH.active else None
+        if BENCH.active:
+            if bench_signal is None:
+                signal = np.zeros(points)
+            else:
+                phase = (time_s * bench_signal["freq_hz"] + bench_signal["phase_deg"] / 360.0) % 1.0
+                half = 0.5 * bench_signal["vpp"]
+                signal = bench_signal["offset_v"] + {
+                    "SQU": np.where(phase < 0.5, half, -half),
+                    "RAMP": (phase - 0.5) * bench_signal["vpp"],
+                }.get(bench_signal["function"], half * np.sin(2 * np.pi * phase))
+            noise = rng.normal(0.0, max((bench_signal or {}).get("vpp", 0.0) * 0.005, 1e-4), points)
+        elif channel == 1:
             if self.wgen["enabled"]:
                 frequency = float(self.wgen["freq_hz"])
                 vpp = float(self.wgen["vpp"])
@@ -110,6 +125,8 @@ class SimScopeDriver:
         if pair not in self.active_measurements:
             self.active_measurements.append(pair)
         rng = np.random.default_rng()
+        if BENCH.active:
+            return {"channel": channel, "quantity": q, "value": BENCH.measure_scope(channel, q), "unit": units[q]}
         if q == "phase":
             value = float(rng.normal(0.0, 0.05))
         else:

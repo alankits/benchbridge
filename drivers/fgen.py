@@ -138,6 +138,14 @@ class FunctionGeneratorDriver:
                 ) from exc
             raise
 
+    def set_frequency(self, freq_hz: float, channel: int = 1) -> dict[str, Any]:
+        """Change only the frequency, output left as it is (used by sweeps)."""
+        if channel not in (1, 2):
+            raise ValueError("33522B channel must be 1 or 2")
+        self.inst.write(f":SOUR{channel}:FREQ {float(freq_hz):.12g}")
+        self._assert_no_errors()
+        return {"channel": channel, "freq_hz": float(self.inst.query(f":SOUR{channel}:FREQ?"))}
+
     def set_output(self, enabled: bool, channel: int = 1) -> dict[str, Any]:
         if channel not in (1, 2):
             raise ValueError("33522B channel must be 1 or 2")

@@ -1,5 +1,7 @@
 """Deterministic simulator for a Keysight 34461A digital multimeter."""
 
+from .bench_model import BENCH
+
 
 class SimDigitalMultimeterDriver:
     _values = {"DCV": (1.2345, "V"), "RES": (1000.0, "ohm")}
@@ -31,6 +33,11 @@ class SimDigitalMultimeterDriver:
             return {"function": self.function, "value": self._last_value,
                     "unit": self._values[self.function][1], **self.settings}
         value, unit = self._values[self.function]
+        if BENCH.active:
+            value = BENCH.dmm_value(self.function)
+            if value is None:  # open circuit or overload
+                self._last_value = None
+                return {"function": self.function, "value": None, "overload": True, "unit": unit, **self.settings}
         measured = value - self.settings["null_offset"] if self.settings["null_enabled"] else value
         self._last_value = measured
         return {"function": self.function, "value": measured, "unit": unit, **self.settings}
