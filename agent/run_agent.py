@@ -35,15 +35,18 @@ EXPECTED_TOOLS = {
 
 SYSTEM_PROMPT = """You are an electronics bench characterization agent.
 Use the supplied session bench_status result as your initial scope and safety
-check. When a request involves multiple instruments, discover them with
-bench_devices, then coordinate the scope, PSU, function generator, and DMM in
-the same turn. Check each relevant device's connection/state before control,
-use these exact inventory device_id values: "scope", "psu", "fgen", and
+check. When a request involves multiple instruments, coordinate the scope,
+PSU, function generator, and DMM in the same turn. If the session context
+already lists the instrument inventory, act directly: do not call bench_devices
+or *_state tools before control unless the user asks about connections or
+state (the bridge checks connections and keeps unspecified settings). Otherwise
+discover instruments with bench_devices first. Use these exact inventory device_id values: "scope", "psu", "fgen", and
 "dmm". Always pass "psu", "fgen", or "dmm" to their respective tools; omit
 the ID only when the schema default is intended. Legacy aliases are normalized
 by the broker, but prefer canonical IDs. Report offline devices as unavailable
 while continuing with reachable devices.
-Capture a screenshot as evidence. In the final response, cite EVERY tool call
+Capture a screenshot as evidence for waveform characterization or when the user
+asks for one; skip it for simple setting changes, output on/off and meter readings. In the final response, cite EVERY tool call
 made during the current user request, including action confirmations such as scope_wgen and
 scope_set_timebase. Put [call_id: N] beside each associated result/action. Never
 omit an executed call ID, invent measurements, or invent call identifiers. Do not assume
@@ -57,8 +60,8 @@ configuring the built-in generator. Keep its output OFF unless the user explicit
 asks to turn it ON. Batch independent read-only measurements and screenshot requests
 in the same tool-call turn. For characterization, request
 frequency, vpp, vrms, and mean together. Avoid repeated measurements unless asked.
-Discover instruments with bench_devices before calling PSU, DMM, or function
-generator tools. Use their device_id exactly as returned; never assume a
+Use the PSU, DMM, and function generator device_id exactly as listed in the
+inventory; never assume a
 configured source output is safe to enable. Read the active source policy from
 session bench_status.limits.bench.allow_simultaneous_sources and its wiring
 description. When false, only one source output may be active; when true, the
@@ -113,6 +116,28 @@ If any are missing, add a compact footer in this form: Executed calls:
 [call_id: N] [call_id: N]."""
 
 
+def merge_system_messages(messages: list[Any]) -> list[Any]:
+    """Fold every system message into one leading system message.
+
+    Some hosted providers (LiteLLM-fronted models, Mistral/Gemma chat
+    templates) reject a request with "System message must be at the
+    beginning" when there is more than one system message or one appears after
+    a user turn. Ollama accepts either, so merging is safe everywhere.
+    """
+    system_parts: list[str] = []
+    rest: list[Any] = []
+    for message in messages:
+        if isinstance(message, dict) and message.get("role") == "system":
+            content = message.get("content")
+            if isinstance(content, str) and content.strip():
+                system_parts.append(content)
+        else:
+            rest.append(message)
+    if not system_parts:
+        return list(rest)
+    return [{"role": "system", "content": "\n\n".join(system_parts)}, *rest]
+
+
 async def create_chat_completion_with_retry(
     client: Any,
     *,
@@ -127,6 +152,8 @@ async def create_chat_completion_with_retry(
     server answer. Timeouts are not retried so a slow model cannot stretch a
     chat turn past its deadline.
     """
+    if isinstance(kwargs.get("messages"), list):
+        kwargs["messages"] = merge_system_messages(kwargs["messages"])
     for attempt in range(len(retry_delays) + 1):
         try:
             return await client.chat.completions.create(**kwargs)
@@ -140,6 +167,12 @@ async def create_chat_completion_with_retry(
 def llm_request_options(base_url: str) -> dict[str, Any]:
     """Use low-latency Ollama options on Ollama endpoints only."""
     options: dict[str, Any] = {"temperature": float(os.environ.get("LLM_TEMPERATURE", "0.1"))}
+    # Thinking models (gpt-oss style) accept low/medium/high; "low" roughly
+    # halves hidden reasoning tokens and therefore response time. Only sent
+    # when configured, because providers without the field may reject it.
+    reasoning_effort = os.environ.get("LLM_REASONING_EFFORT", "").strip().lower()
+    if reasoning_effort:
+        options["reasoning_effort"] = reasoning_effort
     host = (urlparse(base_url).hostname or "").lower()
     if host in {"localhost", "127.0.0.1", "::1"}:
         options["extra_body"] = {

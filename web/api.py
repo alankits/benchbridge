@@ -55,6 +55,9 @@ MODEL = os.environ.get("LLM_MODEL", "qwen3:8b")
 BASE_URL = os.environ.get("LLM_BASE_URL", "http://localhost:11434/v1")
 API_KEY = os.environ.get("LLM_API_KEY", "ollama")
 LLM_REQUEST_TIMEOUT_SECONDS = max(1.0, float(os.environ.get("LLM_REQUEST_TIMEOUT_SECONDS", "60")))
+# Output-token cap per model request. Thinking models spend part of it on hidden
+# reasoning, so a small cap (the old 512) can leave nothing for the answer.
+LLM_MAX_TOKENS = max(256, int(os.environ.get("LLM_MAX_TOKENS", "2048")))
 LLM_CHAT_TIMEOUT_SECONDS = max(
     LLM_REQUEST_TIMEOUT_SECONDS,
     float(os.environ.get("LLM_CHAT_TIMEOUT_SECONDS", "150")),
@@ -382,7 +385,12 @@ _STATE_BEFORE = re.compile(
     r"(?:the\s+)?(?:(?:scope|oscilloscope)(?:'s)?\s+)?$"
 )
 _STATE_AROUND = re.compile(r"\b(?:turn|switch|set|put)\s+(?:the\s+)?$")
-_STATE_AFTER = re.compile(r"^\s*(?:(?:of|on)\s+the\s+(?:scope|oscilloscope)\s+)?(?:to\s+)?(on|off|enabled?|disabled?)\b")
+# "on" followed by "the scope"/"the screen" is a location ("Vpp of CH1 on the
+# oscilloscope"), not a request to turn the channel on.
+_STATE_AFTER = re.compile(
+    r"^\s*(?:(?:of|on)\s+the\s+(?:scope|oscilloscope)\s+)?(?:to\s+)?(on|off|enabled?|disabled?)\b"
+    r"(?!\s+(?:the|a|an|this|that|my|scope|oscilloscope|screen|display)\b)"
+)
 _ON_WORDS = {"on", "enable", "enabled", "activate", "show", "display", "unhide"}
 
 
@@ -405,7 +413,7 @@ def _requested_channel_states(message: str) -> dict[int, bool]:
                 state = (found.group(1) or found.group(2)) in _ON_WORDS
             else:
                 found_after = _STATE_AFTER.match(after)
-                if found_after and (_STATE_AROUND.search(before) or not re.search(r"\b(?:measure|read|trigger)\b", before[-25:])):
+                if found_after and (_STATE_AROUND.search(before) or not re.search(r"\b(?:measure|measurement|read|reading|trigger)\b", before)):
                     state = found_after.group(1).startswith("on") or found_after.group(1).startswith("enable")
             if state is None and previous_state is not None and previous_end is not None \
                     and re.fullmatch(r"\s*(?:and|&|or)?\s*", clause[previous_end:match.start()]):
@@ -461,6 +469,70 @@ def _ok_calls(calls: list[dict[str, Any]], tool: str) -> list[dict[str, Any]]:
     return [call for call in calls if call.get("tool") == tool and call.get("status") == "ok"]
 
 
+_OUTPUT_SWITCH = re.compile(
+    r"\b(?:turn|switch)(?:ed|ing)?\s+(on|off)\b"
+    r"|\b(?:turn|switch)(?:ed|ing)?\s+(?:[\w'-]+\s+){1,6}?(on|off)\b"
+    r"|\b(enable|disable)\b"
+)
+_OUTPUT_NEGATION = re.compile(r"\b(?:don't|do\s+not|never|not|without|avoid|leave|keep|unless|before)\b")
+_GEN_OUT_WORDS = re.compile(r"\bgen\s*out\b|\bwave\s*gen\b|\bscope\s+generator\b|\bbuilt-?in\s+generator\b")
+
+
+def _requested_output_states(message: str) -> list[tuple[str, dict[str, Any]]]:
+    """Explicit 'turn the PSU/FGEN/Gen Out output on|off' requests as tool calls.
+
+    A thinking model sometimes answers "it is already off" from a stale
+    session snapshot instead of calling the tool. Only plain imperative
+    clauses count; anything hedged ("keep it off", "leave the output off",
+    "don't turn it on") is left to the model.
+    """
+    text = message.lower()
+    requested: list[tuple[str, dict[str, Any]]] = []
+    for family, tool in (("psu", "psu_output"), ("fgen", "fgen_output"), ("wgen", "scope_wgen")):
+        for clause, actionable in _device_clauses(text, family):
+            if not actionable or _OUTPUT_NEGATION.search(clause):
+                continue
+            if family == "wgen" and not _GEN_OUT_WORDS.search(clause):
+                continue  # "turn on CH3 of the scope" is a scope channel
+            if family != "wgen" and not (re.search(r"\boutputs?\b", clause) or re.search(_AUTH_TARGETS[family], clause)):
+                continue
+            if family == "fgen" and re.search(r"\b(?:both|all)\b", clause):
+                continue
+            switch = _OUTPUT_SWITCH.search(clause)
+            if not switch:
+                continue
+            word = next(group for group in switch.groups() if group)
+            args: dict[str, Any] = {"enabled": word in {"on", "enable"}}
+            if family == "fgen":
+                channel = re.search(r"\b(?:ch|channel)\s*([12])\b", clause)
+                args.update({"device_id": "fgen", "channel": int(channel.group(1)) if channel else 1})
+            elif family == "psu":
+                args["device_id"] = "psu"
+            requested.append((tool, args))
+    return requested
+
+
+def _model_args_corrected(model_name: str, model_args: dict[str, Any], name: str, args: dict[str, Any]) -> bool:
+    """True when the bridge changed the tool or a value the model supplied.
+
+    Fields the model left out and the bridge filled from instrument state do
+    not count; neither does device_id normalization.
+    """
+    if model_name != name:
+        return True
+    for key, value in model_args.items():
+        if key == "device_id" or key not in args:
+            continue
+        final = args[key]
+        if isinstance(value, (int, float)) and not isinstance(value, bool) \
+                and isinstance(final, (int, float)) and not isinstance(final, bool):
+            if abs(float(value) - float(final)) > 1e-9 * max(1.0, abs(float(final))):
+                return True
+        elif str(value).strip().upper() != str(final).strip().upper():
+            return True
+    return False
+
+
 def _missing_requested_calls(message: str, calls: list[dict[str, Any]],
                              unhandled: list[str]) -> list[tuple[str, dict[str, Any]]]:
     """Explicit, exactly-parsed requests the model has not carried out this turn."""
@@ -508,6 +580,24 @@ def _missing_requested_calls(message: str, calls: list[dict[str, Any]],
             fgen_text = " ".join(clause for clause, _actionable in _device_clauses(text, "fgen"))
             channel = re.search(r"\b(?:ch|channel)\s*([12])\b", fgen_text)
             add("fgen_output", {"device_id": "fgen", "enabled": True, "channel": int(channel.group(1)) if channel else 1})
+    # "Which instruments are connected?" must be answered from a live check,
+    # not from the inventory captured when the session started.
+    if re.search(r"\b(?:connected|online|offline|reachable|available)\b", text) \
+            and re.search(r"\b(?:instruments?|devices?|equipment|bench)\b", text) \
+            and not _ok_calls(calls, "bench_devices"):
+        add("bench_devices", {})
+    # Explicit source output on/off (PSU, FGEN channel, scope Gen Out).
+    for tool, args in _requested_output_states(message):
+        if any(call.get("tool") == tool and call.get("status") == "refused" for call in calls):
+            continue  # never retry or substitute after a refusal
+        if any(call["args"].get("enabled") is args["enabled"]
+               and int(call["args"].get("channel", 1)) == int(args.get("channel", 1))
+               for call in _ok_calls(calls, tool)):
+            continue
+        if any(tool == queued_tool and queued.get("enabled") is args["enabled"]
+               and queued.get("channel") == args.get("channel") for queued_tool, queued in missing):
+            continue
+        add(tool, args)
     # Readings that were asked for but not taken.
     for tool, args in _requested_reads(message, ["scope", "psu", "dmm"], include_actionable=True):
         if tool == "scope_measure":
@@ -1152,9 +1242,16 @@ class Runtime:
             if BACKEND == "hardware":
                 await self.scope_tool("scope_read_state", {}, "system")
             self.status_call_id = _tool_call_id(status_payload)
+            inventory = [
+                {key: snapshot.get(key) for key in ("device_id", "type", "model", "connected")}
+                for snapshot in (device_payload.get("devices", []) if isinstance(device_payload, dict) else [])
+                if isinstance(snapshot, dict)
+            ]
             self.session_context = {
                 "role": "system",
-                "content": "Session bench_status result (already executed): " + json.dumps(status_payload, ensure_ascii=False, default=str),
+                "content": "Session bench_status result (already executed): " + json.dumps(status_payload, ensure_ascii=False, default=str)
+                + ("\nInstrument inventory at session start (bench_devices, already executed): "
+                   + json.dumps(inventory, ensure_ascii=False, default=str) if inventory else ""),
             }
             if self.status_call_id is not None:
                 self.executed_call_ids.add(self.status_call_id)
@@ -1237,6 +1334,10 @@ class Runtime:
             readings_taken: dict[str, Any] = {}
             continuation_nudges = 0
             reads_synthesized = False
+            # How much help the model needed this turn; reported with the reply
+            # so different models can be compared on the same requests.
+            diagnostics: dict[str, Any] = {"llm_requests": 0, "llm_seconds": 0.0, "synthesized_calls": 0,
+                                           "corrected_calls": 0, "blocked_unrequested": 0}
             interlock_final = False
             cap_final = False
             tool_properties = {
@@ -1281,6 +1382,8 @@ class Runtime:
                     remaining = chat_deadline - asyncio.get_running_loop().time()
                     if remaining <= 0:
                         raise asyncio.TimeoutError
+                    diagnostics["llm_requests"] += 1
+                    llm_started = asyncio.get_running_loop().time()
                     completion = await asyncio.wait_for(
                         create_chat_completion_with_retry(
                             self.client,
@@ -1289,11 +1392,12 @@ class Runtime:
                             tools=None if force_final else request_tools,
                             tool_choice=None if force_final else "auto",
                             parallel_tool_calls=False if force_final else True,
-                            max_tokens=512,
+                            max_tokens=LLM_MAX_TOKENS,
                             **llm_request_options(BASE_URL),
                         ),
                         timeout=min(LLM_REQUEST_TIMEOUT_SECONDS, remaining),
                     )
+                    diagnostics["llm_seconds"] += asyncio.get_running_loop().time() - llm_started
                 except asyncio.TimeoutError:
                     logging.warning(
                         "LLM chat turn timed out after %.1f seconds (%d tool calls completed)",
@@ -1326,6 +1430,7 @@ class Runtime:
                     # normal path: authorization, safety limits and interlocks
                     # still apply to every call.
                     reads_synthesized = True
+                    diagnostics["synthesized_calls"] += len(synthetic_reads)
                     force_final = False
                     if _strip_tool_markup(message.content):
                         self.history.append({"role": "assistant", "content": _strip_tool_markup(message.content)})
@@ -1504,6 +1609,7 @@ class Runtime:
                         args = json.loads(tool_call.function.arguments or "{}")
                         if not isinstance(args, dict):
                             raise ValueError("Tool arguments must be a JSON object")
+                        model_name, model_args = name, dict(args)
                         if name not in EXPECTED_TOOLS:
                             raise ValueError(f"Unknown instrument tool: {name}")
                         if (name == "scope_set_horizontal_position" and requested_timebase_s is not None
@@ -1547,6 +1653,13 @@ class Runtime:
                             # power_w, ...) back as arguments. Drop anything the tool
                             # schema does not define so duplicates are recognised.
                             args = {key: value for key, value in args.items() if key in allowed_fields}
+                        if name == "scope_wgen" and not set(args) - {"enabled"}:
+                            # Output-only Gen Out switch: refresh the cached Gen Out
+                            # settings so a front-panel change is not overwritten.
+                            try:
+                                await self.scope_tool("scope_read_state", {}, "system")
+                            except Exception:
+                                logging.warning("Could not refresh scope state before a Gen Out switch", exc_info=True)
                         self._fill_from_current_state(name, args)
                         _correct_unit_slips(name, args, requested_values)
                         _enforce_typed_values(name, args, user_message)
@@ -1643,6 +1756,7 @@ class Runtime:
                         is_safety_transition = str(tool_call.id).startswith("safe-off-") or str(tool_call.id).startswith("safe-resistance-")
                         if name in _MUTATING_TOOLS and not is_safety_transition and not _user_authorized_control(name, args, auth_message):
                             unauthorized_control_attempt = True
+                            diagnostics["blocked_unrequested"] += 1
                             if signature in refused_signatures:
                                 previous_id = refused_signatures[signature].get("call_id")
                                 return tool_call, {
@@ -1705,6 +1819,9 @@ class Runtime:
                                 "duplicate": True,
                                 "blocked_by_call_id": previous_id,
                             }, name, args
+                        if not str(tool_call.id).startswith(("requested-read-", "safe-")) \
+                                and _model_args_corrected(model_name, model_args, name, args):
+                            diagnostics["corrected_calls"] += 1
                         payload = await self.scope_tool(name, args, "llm")
                         if isinstance(payload, dict) and payload.get("status") == "ok":
                             successful_control_signatures[signature] = payload
@@ -1841,6 +1958,8 @@ class Runtime:
                 "tool_calls": turn_messages,
                 "citation_check": {"passed": passed, "details": details},
                 "latest_screenshot": latest_screenshot,
+                "diagnostics": {**diagnostics, "llm_seconds": round(diagnostics["llm_seconds"], 2),
+                                "continuation_nudges": continuation_nudges},
             }
 
     def _fill_from_current_state(self, name: str, args: dict[str, Any]) -> None:

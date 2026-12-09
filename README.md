@@ -132,7 +132,7 @@ How the agent behaves:
 - **Requested steps get done.** If the model stops early, the bridge carries out the explicit, exactly-specified parts it skipped, through the same safety checks.
 - **Replies are grounded.** Each reply ends with the changes applied, the readings taken, and any refusals, each with its `[call_id: N]` from the audit database. The citation check rejects numbers that have no call behind them.
 
-Model choice: a small local model such as `qwen2.5:3b` works because of these safeguards, but its wording can be odd. `qwen3:8b` or a hosted model gives better explanations. Set `LLM_MODEL` in `.env`.
+Model choice: a small local model such as `qwen2.5:3b` works because of these safeguards, but its wording can be odd. `qwen3:8b` or a hosted model gives better explanations. Set `LLM_MODEL` in `.env`. For a hosted thinking model (for example `sofie-think-0`), set `LLM_REASONING_EFFORT=low`: these servers generate slowly, so hidden reasoning tokens dominate reply time. Requests always carry a single leading system message, because LiteLLM-fronted providers reject any other layout.
 
 ## Configuration
 
@@ -152,6 +152,8 @@ Model choice: a small local model such as `qwen2.5:3b` works because of these sa
 | `LLM_TEMPERATURE` | Sampling temperature | `0.1` |
 | `LLM_THINK` | Provider reasoning flag | `false` |
 | `LLM_KEEP_ALIVE` | Provider keep-alive | `15m` |
+| `LLM_MAX_TOKENS` | Output-token cap per model request; thinking models spend part of it on hidden reasoning | `2048` |
+| `LLM_REASONING_EFFORT` | `low`/`medium`/`high` for hosted thinking models; sent only when set | unset |
 | `LLM_REQUEST_TIMEOUT_SECONDS` | Timeout for one model request | `60` |
 | `LLM_CHAT_TIMEOUT_SECONDS` | Time limit for one chat turn | `150` |
 | `BENCHBRIDGE_API_URL` | API used by the OpenCode MCP proxy | `http://127.0.0.1:8000` |
@@ -195,6 +197,16 @@ The project `opencode.json` uses absolute paths to `.venv/bin/python` and `serve
 ```
 
 `tests/test_scope_hw.py` needs the real oscilloscope. `tests/test_chat_hardening.py` covers the chat safeguards: authorization, unit correction, value enforcement, interlocks, duplicate suppression, and grounded replies.
+
+### Comparing chat models on the bench
+
+`tests/compare_models_hw.py` runs the same 34 chat requests (20 basic, 14 hard) against each model on the real bench. It checks every result by reading the instruments back and records time and how much help BenchBridge had to give. Put one key per model in `.env` as `<MODEL_ID>_KEY` (e.g. `SOFIE_CODE_0_KEY`), stop `./web/start.sh`, then run:
+
+```bash
+.venv/bin/python tests/compare_models_hw.py sofie-code-0 sofie-code-1 sofie-think-0
+```
+
+Results go to `data/model_comparison/<timestamp>/` (git-ignored). The 2026-12-09 comparison of the three Sofie models, including every prompt and pass criterion, is in [docs/benchmarks/2026-12-09-sofie-model-comparison.md](docs/benchmarks/2026-12-09-sofie-model-comparison.md). Each `/api/chat` reply also carries a `diagnostics` block: model requests, model time, corrected values, steps the bridge added, nudges and blocked unrequested actions.
 
 ## Project layout
 

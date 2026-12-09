@@ -13,11 +13,13 @@ from server.mcp_server import create_server
 import web.api as api
 
 
-def _run_chat(monkeypatch, tmp_path, prompt, batches, final_text="Done.", previous_prompt=""):
+def _run_chat(monkeypatch, tmp_path, prompt, batches, final_text="Done.", previous_prompt="", pre=None):
     """Run one chat turn where the fake model emits `batches` of tool calls, then text."""
     db_path = tmp_path / "chat.db"
     monkeypatch.setattr(api, "DB_PATH", db_path)
     service = create_server(backend="sim", db_path=str(db_path))
+    if pre is not None:
+        pre(service)
 
     class SimSession:
         async def call_tool(self, name, args):
@@ -614,3 +616,83 @@ def test_turn_on_ch3_is_carried_out_when_the_model_does_nothing(monkeypatch, tmp
     result, _service = _run_chat(monkeypatch, tmp_path, "turn on CH3 of the scope", [[("bench_devices", {})], ""])
     calls = [call for call in result["tool_calls"] if call["tool"] == "scope_set_channel"]
     assert calls and calls[-1]["args"] == {"channel": 3, "enabled": True} and calls[-1]["status"] == "ok"
+
+
+def test_system_messages_are_merged_into_one_leading_message():
+    """Hosted providers reject a second system message or one after a user turn."""
+    from agent.run_agent import create_chat_completion_with_retry
+
+    sent: dict = {}
+
+    class Recorder:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=self)
+        async def create(self, **kwargs):
+            sent.update(kwargs)
+            return "ok"
+
+    history = [
+        {"role": "system", "content": "prompt"},
+        {"role": "system", "content": "bench status"},
+        {"role": "user", "content": "hi"},
+        {"role": "system", "content": "late note"},
+        {"role": "assistant", "content": "hello"},
+    ]
+    assert asyncio.run(create_chat_completion_with_retry(Recorder(), messages=history)) == "ok"
+    roles = [m["role"] for m in sent["messages"]]
+    assert roles == ["system", "user", "assistant"]
+    assert sent["messages"][0]["content"] == "prompt\n\nbench status\n\nlate note"
+    # The runtime's own history is not modified.
+    assert len(history) == 5
+
+
+def test_on_the_scope_is_a_location_not_a_channel_on_request():
+    assert api._requested_channel_states("Measure the frequency, Vpp, Vrms and mean of CH1 on the oscilloscope.") == {}
+    assert api._requested_channel_states("CH1 on the scope: set 1 V/div") == {}
+    assert api._requested_channel_states("turn on ch3 of scope") == {3: True}
+    assert api._requested_channel_states("switch CH3 on") == {3: True}
+    assert api._requested_channel_states("turn CH2 on the scope on") == {2: True}
+
+
+def test_explicit_gen_out_off_runs_even_when_model_claims_already_off(monkeypatch, tmp_path):
+    """A stale session snapshot must not stop an explicit 'turn Gen Out off'."""
+    result, service = _run_chat(
+        monkeypatch, tmp_path, "Turn the scope Gen Out output off.", [],
+        final_text="The scope Gen Out is already off. No change was needed.",
+        previous_prompt="", pre=lambda svc: svc.scope_wgen(enabled=True, function="SIN", freq_hz=1000.0, vpp=0.2, offset_v=0.0))
+    calls = [(c["tool"], c["args"].get("enabled"), c["status"]) for c in result["tool_calls"]]
+    assert ("scope_wgen", False, "ok") in calls
+    wgen_call = next(c for c in result["tool_calls"] if c["tool"] == "scope_wgen")
+    assert wgen_call["result"].get("data", wgen_call["result"])["enabled"] is False
+    # The settings it had are kept; only the output is switched.
+    assert wgen_call["args"]["vpp"] == 0.2
+
+
+def test_hedged_output_wording_is_not_synthesized():
+    assert api._requested_output_states("Set the power supply to 1.2 V. Keep the PSU output off.") == []
+    assert api._requested_output_states("Configure fgen channel 1 for 2 kHz. Leave its output off.") == []
+    assert api._requested_output_states("Do not turn on the power supply output.") == []
+    assert api._requested_output_states("turn on ch3 of scope") == []
+    assert api._requested_output_states("Turn off the function generator channel 2 output.") == [
+        ("fgen_output", {"enabled": False, "device_id": "fgen", "channel": 2})]
+
+
+def test_connection_question_gets_a_live_device_check(monkeypatch, tmp_path):
+    result, _service = _run_chat(
+        monkeypatch, tmp_path, "Which instruments are connected? Do not change any settings.", [],
+        final_text="All four instruments are connected.")
+    assert [(c["tool"], c["status"]) for c in result["tool_calls"]] == [("bench_devices", "ok")]
+
+
+def test_chat_reports_how_much_the_bridge_helped(monkeypatch, tmp_path):
+    result, _service = _run_chat(
+        monkeypatch, tmp_path,
+        "Configure the function generator channel 1 for a 2 kHz square wave, 200 mVpp. Leave its output off.",
+        [[("fgen_configure", {"device_id": "fgen", "channel": 1, "function": "SQU", "freq_hz": 2000, "vpp": 200})]],
+    )
+    diagnostics = result["diagnostics"]
+    assert diagnostics["corrected_calls"] == 1       # 200 Vpp -> 0.2 Vpp
+    assert diagnostics["llm_requests"] == 2           # tool round + final reply
+    assert diagnostics["synthesized_calls"] == 0 and diagnostics["blocked_unrequested"] == 0
+    assert api._model_args_corrected("psu_configure", {"voltage_v": 1.2, "device_id": "PSU"},
+                                     "psu_configure", {"voltage_v": 1.2, "device_id": "psu", "current_limit_a": 0.1}) is False
