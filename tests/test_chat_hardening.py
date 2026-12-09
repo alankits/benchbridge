@@ -723,3 +723,125 @@ def test_terse_output_on_off_commands_are_authorized():
     # Not output commands.
     for prompt in ("set the fgen to 1 kHz", "measure the fgen frequency on ch1", "what is on ch1 of fgen?"):
         assert not api._user_authorized_control("fgen_output", on, prompt), prompt
+
+
+def test_turn_everything_off_authorizes_and_completes_every_source_off(monkeypatch, tmp_path):
+    for prompt in ("Turn everything off.", "turn off everything", "Switch it all off please", "Everything off"):
+        assert api._ALL_SOURCES_OFF.search(prompt), prompt
+        assert api._user_authorized_control("psu_output", {"device_id": "psu", "enabled": False}, prompt)
+        assert api._user_authorized_control("fgen_output", {"device_id": "fgen", "channel": 1, "enabled": False}, prompt)
+        assert api._user_authorized_control("scope_wgen", {"enabled": False}, prompt)
+        # Only ever the OFF direction.
+        assert not api._user_authorized_control("psu_output", {"device_id": "psu", "enabled": True}, prompt)
+        assert not api._user_authorized_control("scope_wgen", {"enabled": True}, prompt)
+    for prompt in ("turn all channels off on the scope", "is everything off?", "set CH1 to 1 V/div"):
+        assert not api._ALL_SOURCES_OFF.search(prompt), prompt
+    result, _service = _run_chat(
+        monkeypatch, tmp_path, "Turn everything off.",
+        [[("psu_output", {"device_id": "psu", "enabled": False}),
+          ("fgen_output", {"device_id": "fgen", "enabled": False, "channel": 1})], ""],
+    )
+    offs = {(call["tool"], call["args"].get("channel")) for call in result["tool_calls"]
+            if call["status"] == "ok" and call["args"].get("enabled") is False}
+    assert {("psu_output", None), ("fgen_output", 1), ("fgen_output", 2)} <= offs
+
+
+def test_all_off_turns_gen_out_off_without_reprogramming_it(monkeypatch, tmp_path):
+    api.runtime.broker.state.setdefault("wgen", {}).update(
+        {"enabled": True, "function": "SIN", "freq_hz": 1000.0, "vpp": 0.5, "offset_v": 0.0})
+    calls = api._missing_requested_calls("Turn everything off.", [], [], wgen_enabled=True)
+    assert ("scope_wgen", {"enabled": False}) in calls
+    assert ("scope_wgen", {"enabled": False}) not in api._missing_requested_calls("Turn everything off.", [], [])
+    result, _service = _run_chat(
+        monkeypatch, tmp_path, "Turn everything off.",
+        [[("scope_wgen", {"enabled": False, "function": "SQU", "freq_hz": 5000.0, "vpp": 2.0, "offset_v": 0.0})]],
+    )
+    wgen = next(call for call in result["tool_calls"] if call["tool"] == "scope_wgen")
+    assert wgen["status"] == "ok", wgen
+    assert wgen["args"]["enabled"] is False
+    assert (wgen["args"]["function"], wgen["args"]["freq_hz"], wgen["args"]["vpp"]) == ("SIN", 1000.0, 0.5)
+    api.runtime.broker.state["wgen"]["enabled"] = False
+
+
+def test_psu_field_the_user_did_not_mention_is_not_changed(monkeypatch, tmp_path):
+    api.runtime.broker.for_device("psu").state.update(
+        {"voltage_v": 3.3, "current_limit_a": 0.25, "ovp_enabled": True, "ovp_level_v": 12.0, "ocp_enabled": True})
+    result, _service = _run_chat(
+        monkeypatch, tmp_path, "Set the PSU to 5 V.",
+        [[("psu_configure", {"device_id": "psu", "voltage_v": 5.0, "current_limit_a": 0.1})]],
+    )
+    call = next(call for call in result["tool_calls"] if call["tool"] == "psu_configure")
+    assert call["status"] == "ok"
+    assert call["args"]["voltage_v"] == 5.0 and call["args"]["current_limit_a"] == 0.25
+    # Both mentioned: both applied.
+    api.runtime.broker.for_device("psu").state.update({"voltage_v": 3.3, "current_limit_a": 0.25})
+    result, _service = _run_chat(
+        monkeypatch, tmp_path, "Set the PSU to 5 V with a 100 mA current limit.",
+        [[("psu_configure", {"device_id": "psu", "voltage_v": 5.0, "current_limit_a": 0.1})]],
+    )
+    call = next(call for call in result["tool_calls"] if call["tool"] == "psu_configure")
+    assert call["args"]["voltage_v"] == 5.0 and call["args"]["current_limit_a"] == 0.1
+
+
+def test_partial_dmm_configure_keeps_function_and_nplc(monkeypatch, tmp_path):
+    api.runtime.broker.for_device("dmm").state.update(
+        {"function": "DCV", "range": 10.0, "nplc": 10.0, "auto_zero": True,
+         "null_enabled": False, "null_offset": 0.0, "trigger_mode": "AUTO"})
+    result, _service = _run_chat(
+        monkeypatch, tmp_path, "Now change it to auto range.",
+        [[("dmm_configure", {"device_id": "dmm", "range_value": "AUTO"})]],
+        previous_prompt="Set the DMM to DC voltage, 10 V range, NPLC 10 and read it.",
+    )
+    call = next(call for call in result["tool_calls"] if call["tool"] == "dmm_configure")
+    assert call["status"] == "ok", call
+    assert call["args"]["function"] == "DCV" and call["args"]["nplc"] == 10.0
+    assert call["args"]["range_value"] == "AUTO"
+    assert "DMM set to None" not in result["reply"]
+    # A function change does not carry the old range over.
+    args = {"device_id": "dmm", "function": "RES"}
+    api.runtime._fill_from_current_state("dmm_configure", args)
+    assert "range_value" not in args and args["nplc"] == 10.0
+
+
+def test_negative_psu_voltage_is_a_400_and_keeps_the_psu_online(monkeypatch, tmp_path):
+    db_path = tmp_path / "rest.db"
+    service = create_server(backend="sim", db_path=str(db_path))
+
+    class FailingSession:
+        async def call_tool(self, name, args):
+            return SimpleNamespace(structuredContent={
+                "status": "error",
+                "reason": "Error executing tool psu_configure: 1 validation error for psu_configureArguments\n"
+                          "voltage_v\n  Input should be greater than or equal to 0 "
+                          "[type=greater_than_equal, input_value=-1.0, input_type=float]"})
+
+    old_session = api.runtime.session
+    device = api.runtime.broker.for_device("psu")
+    device.connected, device.error = True, None
+    api.runtime.session = FailingSession()
+    try:
+        with __import__("pytest").raises(api.HTTPException) as caught:
+            asyncio.run(api.runtime.scope_tool("psu_configure", {"device_id": "psu", "voltage_v": -1.0,
+                                                                 "current_limit_a": 0.1}, "api"))
+    finally:
+        api.runtime.session = old_session
+        service.close()
+    assert caught.value.status_code == 400
+    assert "greater than or equal to 0" in caught.value.detail and "[type=" not in caught.value.detail
+    assert device.connected is True and device.error is None
+
+
+def test_psu_reading_words_do_not_count_as_a_settings_request(monkeypatch, tmp_path):
+    api.runtime.broker.for_device("psu").state.update(
+        {"voltage_v": 3.3, "current_limit_a": 0.25, "ovp_enabled": True, "ovp_level_v": 12.0, "ocp_enabled": True})
+    args = {"device_id": "psu", "voltage_v": 5.0, "current_limit_a": 0.5}
+    api.runtime._drop_unrequested_psu_fields(
+        args, "Turn the PSU output ON and measure its voltage and current.")
+    assert "voltage_v" not in args and "current_limit_a" not in args
+    args = {"device_id": "psu", "voltage_v": 5.0, "current_limit_a": 0.5}
+    api.runtime._drop_unrequested_psu_fields(args, "Set the PSU voltage to 5 V and the current limit to 500 mA.")
+    assert args["voltage_v"] == 5.0 and args["current_limit_a"] == 0.5
+    # A follow-up that does not name the PSU is left to the model.
+    args = {"device_id": "psu", "voltage_v": 5.0, "current_limit_a": 0.5}
+    api.runtime._drop_unrequested_psu_fields(args, "Now make it 5 V.")
+    assert args["current_limit_a"] == 0.5

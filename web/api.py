@@ -517,8 +517,12 @@ _ALL_SOURCES_OFF = re.compile(
     r"\b(?:off|disabled?)\b"
     r"|\b(?:turn|switch|shut)\s+off\b[^.;,\n]{0,25}\b(?:all|every|active|other|source)\b[^.;,\n]{0,15}"
     r"\b(?:outputs?|sources)\b"
-    r"|\bdisable\b[^.;,\n]{0,25}\b(?:all|every|active|other|source)\b[^.;,\n]{0,15}\b(?:outputs?|sources)\b",
-    re.IGNORECASE,
+    r"|\bdisable\b[^.;,\n]{0,25}\b(?:all|every|active|other|source)\b[^.;,\n]{0,15}\b(?:outputs?|sources)\b"
+    # "Turn everything off", "switch it all off", "turn off everything", "everything off".
+    r"|\b(?:turn|switch|shut|put|set)\s+(?:it\s+)?(?:everything|all)\s+off\b"
+    r"|\b(?:turn|switch|shut)\s+off\s+everything\b"
+    r"|^\s*(?:please\s+)?(?:everything|all)\s+off\b",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 
@@ -601,7 +605,7 @@ def _companion_reads(message: str, model_calls: list[tuple[str, dict[str, Any]]]
 
 
 def _missing_requested_calls(message: str, calls: list[dict[str, Any]],
-                             unhandled: list[str]) -> list[tuple[str, dict[str, Any]]]:
+                             unhandled: list[str], wgen_enabled: bool = False) -> list[tuple[str, dict[str, Any]]]:
     """Explicit, exactly-parsed requests the model has not carried out this turn."""
     missing: list[tuple[str, dict[str, Any]]] = []
     text = message.lower()
@@ -616,8 +620,8 @@ def _missing_requested_calls(message: str, calls: list[dict[str, Any]],
 
     # "Ensure source outputs are OFF first": only while nothing has been turned
     # on this turn, so a requested enable is never undone. The scope Gen Out is
-    # left to the single-source interlock: turning it off here would need its
-    # full configuration.
+    # only switched off when it is known to be on (its other settings are then
+    # filled from the last known state).
     source_enabled = any(call.get("tool") in {"psu_output", "fgen_output", "scope_wgen"}
                          and call.get("args", {}).get("enabled") is True for call in _ok_calls_any(calls))
     if _ALL_SOURCES_OFF.search(text) and not source_enabled:
@@ -628,6 +632,8 @@ def _missing_requested_calls(message: str, calls: list[dict[str, Any]],
                        and call["args"].get("channel", 1) == args.get("channel", 1)
                        for call in _ok_calls(calls, tool)):
                 add(tool, args)
+        if wgen_enabled and not any(call["args"].get("enabled") is False for call in _ok_calls(calls, "scope_wgen")):
+            add("scope_wgen", {"enabled": False})
     # PSU and function-generator settings with exact values, before any enable.
     psu_settings = _requested_psu_settings(message)
     if psu_settings and not _ok_calls(calls, "psu_configure"):
@@ -712,7 +718,10 @@ def _change_summary(calls: list[dict[str, Any]]) -> str:
         elif tool == "fgen_output":
             text = f"FGEN CH{args.get('channel', 1)} output {'ON' if args.get('enabled') else 'OFF'}"
         elif tool == "dmm_configure":
-            text = f"DMM set to {args.get('function')}, range {args.get('range_value', 'AUTO')}"
+            result = call.get("result") if isinstance(call.get("result"), dict) else {}
+            data = result.get("data", result) if isinstance(result.get("data", result), dict) else {}
+            text = (f"DMM set to {args.get('function') or data.get('function') or 'unchanged function'}, "
+                    f"range {args.get('range_value', 'AUTO')}")
         elif tool == "scope_set_channel":
             details = [f"{args['scale_v']} V/div" if "scale_v" in args else "",
                        f"{args['coupling']} coupling" if args.get("coupling") else ""]
@@ -861,7 +870,7 @@ def _user_authorized_control(tool: str, arguments: dict[str, Any], message: str)
     if re.search(r"\b(?:do not|don't|never|without)\s+(?:change|modify|touch)\s+(?:any\s+)?(?:settings?|instruments?|devices?|outputs?|anything)\b", text):
         return False
 
-    if (tool in {"psu_output", "fgen_output"} and arguments.get("enabled") is False
+    if (tool in {"psu_output", "fgen_output", "scope_wgen"} and arguments.get("enabled") is False
             and _ALL_SOURCES_OFF.search(text)):
         return True
 
@@ -1169,6 +1178,15 @@ class Runtime:
                 raise HTTPException(status_code=400, detail=result.get("reason", "Request refused by safety limits"))
             if result.get("status") != "ok":
                 reason_text = str(result.get("reason", "Instrument command failed"))
+                # Arguments the tool schema rejects (for example a negative PSU
+                # voltage) never reached the instrument: a bad request, not a
+                # failed link.
+                if result.get("status") == "error" and re.search(r"validation errors? for \w+Arguments", reason_text):
+                    if source != "api":
+                        return result
+                    detail = re.sub(r"^Error executing tool \w+:\s*", "", reason_text)
+                    detail = re.sub(r"\s*\[type=.*?\]|\s*For further information visit \S+", "", detail)
+                    raise HTTPException(status_code=400, detail=" ".join(detail.split()))
                 # A command the instrument rejected (SCPI error queue) does not
                 # mean the link is down; only I/O failures mark it offline.
                 if result.get("status") == "error" and "SCPI error" not in reason_text:
@@ -1498,7 +1516,8 @@ class Runtime:
                 )
                 unhandled = _unhandled_devices(user_message, turn_messages) if turn_messages else []
                 promised_more = bool(_CONTINUATION_PROMISE.search(_strip_tool_markup(message.content)))
-                synthetic_reads = (_missing_requested_calls(user_message, turn_messages, unhandled)
+                synthetic_reads = (_missing_requested_calls(user_message, turn_messages, unhandled,
+                                                           self._wgen_enabled())
                                    if not message.tool_calls and not reads_synthesized and not interlock_final
                                    and not cap_final else [])
                 if synthetic_reads:
@@ -1736,6 +1755,15 @@ class Runtime:
                             # power_w, ...) back as arguments. Drop anything the tool
                             # schema does not define so duplicates are recognised.
                             args = {key: value for key, value in args.items() if key in allowed_fields}
+                        if (name == "scope_wgen" and args.get("enabled") is False
+                                and _ALL_SOURCES_OFF.search(user_message)
+                                and not re.search(r"\b(?:gen\s*out|wavegen|wave\s*gen|scope\s+generator)\b",
+                                                  user_message, re.IGNORECASE)):
+                            # "Turn everything off" switches Gen Out off without
+                            # reprogramming it with values the model made up.
+                            args = {key: value for key, value in args.items() if key in {"enabled", "device_id"}}
+                        if name == "psu_configure":
+                            self._drop_unrequested_psu_fields(args, user_message)
                         self._fill_from_current_state(name, args)
                         _correct_unit_slips(name, args, requested_values)
                         _enforce_typed_values(name, args, user_message)
@@ -2014,7 +2042,7 @@ class Runtime:
                 final_reply = f"{final_reply}\n\n{blocked_text}" if final_reply else blocked_text
             not_done = [
                 f"{tool}({', '.join(f'{key}={value}' for key, value in args.items() if key != 'device_id')})"
-                for tool, args in _missing_requested_calls(user_message, turn_messages, [])
+                for tool, args in _missing_requested_calls(user_message, turn_messages, [], self._wgen_enabled())
                 if tool in _MUTATING_TOOLS
             ]
             if not_done:
@@ -2053,6 +2081,78 @@ class Runtime:
                 "latest_screenshot": latest_screenshot,
             }
 
+    def _wgen_enabled(self) -> bool:
+        """Whether the scope Gen Out is known to be on."""
+        wgen = self.broker.state.get("wgen") if isinstance(self.broker.state, dict) else None
+        return isinstance(wgen, dict) and wgen.get("enabled") is True
+
+    def _drop_unrequested_psu_fields(self, args: dict[str, Any], message: str) -> None:
+        """Keep the PSU voltage or current limit the user did not ask to change.
+
+        "Set the PSU to 5 V" must not also change the current limit to a value
+        the model made up. A field is dropped (and then refilled from the
+        instrument's last known state) only when the PSU clauses of the prompt
+        give no value and no word for it.
+        """
+        text = " ".join(clause for clause, _actionable in _device_clauses(message.lower(), "psu"))
+        if not text:
+            return  # follow-up turn without the PSU named: leave the model's call alone
+        text = re.sub(r"\b(?:ovp|over[\s-]*voltage(?:\s+protection)?)\b\s*(?:level|threshold)?\s*"
+                      r"(?:at|of|to|=|:)?\s*\d+(?:\.\d+)?\s*m?v\b", " ", text)
+        kinds = {_UNIT_KIND[match.group("unit").lower()][0] for match in _VALUE_WITH_UNIT.finditer(text)}
+        # "measure its voltage and current" asks for a reading, not a setting.
+        text = re.sub(r"\b(?:measure|read|report|check|show|get|tell|what)\w*\b[^,.;]*", " ", text)
+        device = self.broker.devices.get(str(args.get("device_id", "psu")))
+        state = device.state if device is not None else {}
+        checks = (("voltage_v", "voltage", r"\bvolt(?:age|s)?\b"),
+                  ("current_limit_a", "current", r"\b(?:current|limit|amps?|amperes?|milliamps?)\b"))
+        for field, kind, words in checks:
+            if (field in args and kind not in kinds and not re.search(words, text)
+                    and state.get(field) is not None):
+                del args[field]
+
+    def _fill_dmm_from_current_state(self, args: dict[str, Any]) -> None:
+        """"Now change it to auto range" must keep the DMM function and NPLC.
+
+        The tool defaults (DCV, AUTO, NPLC 1, ...) would otherwise reset every
+        setting the call left out. Only values that pass limits.yaml are copied;
+        the range and null settings belong to one function, so they are kept
+        only while the function stays the same.
+        """
+        device = self.broker.devices.get(str(args.get("device_id", "dmm")))
+        current = device.state if device is not None else None
+        if not isinstance(current, dict):
+            return
+        limits = (self.safety_limits.get("devices") or {}).get("dmm") or {}
+        current_function = str(current.get("function") or "").upper()
+        if "function" not in args and current_function in {"DCV", "RES"}:
+            args["function"] = current_function
+        same_function = str(args.get("function", "")).upper() == current_function
+        nplc = current.get("nplc")
+        if ("nplc" not in args and isinstance(nplc, (int, float)) and not isinstance(nplc, bool)
+                and float(nplc) in [float(value) for value in limits.get("allowed_nplc", [])]):
+            args["nplc"] = float(nplc)
+        if "auto_zero" not in args and isinstance(current.get("auto_zero"), bool):
+            args["auto_zero"] = current["auto_zero"]
+        if ("trigger_mode" not in args
+                and current.get("trigger_mode") in limits.get("allowed_trigger_modes", ["AUTO", "SINGLE", "HOLD"])):
+            args["trigger_mode"] = current["trigger_mode"]
+        if not same_function:
+            return
+        current_range = current.get("range")
+        maximum = limits.get("max_voltage_v" if current_function == "DCV" else "max_resistance_ohm")
+        if "range_value" not in args and (
+                str(current_range).upper() == "AUTO"
+                or (isinstance(current_range, (int, float)) and not isinstance(current_range, bool)
+                    and maximum is not None and 0.001 <= float(current_range) <= float(maximum))):
+            args["range_value"] = "AUTO" if str(current_range).upper() == "AUTO" else float(current_range)
+        if "null_enabled" not in args and isinstance(current.get("null_enabled"), bool):
+            args["null_enabled"] = current["null_enabled"]
+        null_offset = current.get("null_offset")
+        if ("null_offset" not in args and isinstance(null_offset, (int, float)) and not isinstance(null_offset, bool)
+                and abs(float(null_offset)) <= float(limits.get("max_null_offset_v", 0.0))):
+            args["null_offset"] = float(null_offset)
+
     def _fill_from_current_state(self, name: str, args: dict[str, Any]) -> None:
         """Make partial configure calls change only the fields the model sent.
 
@@ -2076,6 +2176,9 @@ class Runtime:
         elif name == "scope_wgen":
             fields = ("function", "freq_hz", "vpp", "offset_v")
             current = self.broker.state.get("wgen") if isinstance(self.broker.state, dict) else None
+        elif name == "dmm_configure":
+            self._fill_dmm_from_current_state(args)
+            return
         else:
             return
         if not isinstance(current, dict):
