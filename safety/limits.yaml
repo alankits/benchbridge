@@ -1,7 +1,8 @@
 bench:
-  # This bench uses separate DUT ports for the supply rail and signal inputs.
-  allow_simultaneous_sources: true
-  wiring_description: "Multi-source bench: PSU, FGEN, and scope WaveGen may drive their separate DUT ports concurrently. Verify connections before enabling outputs."
+  # Lab policy: only one source output (PSU, FGEN, or scope WaveGen) may be on
+  # at a time. The server refuses a second output enable.
+  allow_simultaneous_sources: false
+  wiring_description: "Single-source bench: only one of PSU, FGEN, or scope WaveGen may drive the DUT at a time. Turn the active source off before enabling another, and verify connections before enabling outputs."
 
 scope:
   valid_channels: [1, 2, 3, 4]

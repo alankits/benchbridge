@@ -221,6 +221,13 @@ class SafetyValidator:
             "bw_limit": bw_limit, "invert": invert,
         }, "channel configuration")
         self._validate_channel(args.channel)
+        settings = (args.scale_v, args.coupling, args.enabled, args.offset_v, args.probe, args.bw_limit, args.invert)
+        if all(value is None for value in settings):
+            raise SafetyRefusalError(
+                f"scope_set_channel for CH{args.channel} has no setting to change. Pass at least one of "
+                "enabled, scale_v, coupling, offset_v, probe, bw_limit, or invert; "
+                f"to turn CH{args.channel} on, call scope_set_channel(channel={args.channel}, enabled=true)."
+            )
         scope = self._limits["scope"]
         if args.scale_v is not None:
             self._range("scale_v", args.scale_v, scope["min_vdiv"], scope["max_vdiv"], "V/div")

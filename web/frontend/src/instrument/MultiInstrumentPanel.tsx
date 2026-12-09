@@ -53,12 +53,31 @@ export default function MultiInstrumentPanel({ device }: Props) {
   useEffect(() => { setSettingsDirty(false); setError('') }, [device.device_id])
 
   const api = `/api/v1/${device.type}/${encodeURIComponent(device.device_id)}`
+  // Bench limits for the PSU. Front-panel settings can sit above them (for
+  // example a 22 V OVP on a 12 V bench); the form is filled with in-limit
+  // values so APPLY brings the instrument back within the limits instead of
+  // re-sending the out-of-limit value and being refused.
+  const limit = (key: string, fallback: number) => {
+    const value = Number(device.safety?.[key])
+    return Number.isFinite(value) ? value : fallback
+  }
+  const maxVoltage = limit('max_voltage_v', 12)
+  const maxCurrent = limit('max_current_limit_a', 1)
+  const maxOvp = limit('max_ovp_v', 12)
+  const hardwareCurrent = Number(device.state.current_limit_a ?? 0)
+  const hardwareOvp = Number(device.state.ovp_level_v ?? maxOvp)
+  const hardwareVoltage = Number(device.state.voltage_v ?? 0)
+  const psuOverLimits = [
+    hardwareVoltage > maxVoltage ? `voltage ${number(hardwareVoltage)} V > ${number(maxVoltage)} V` : '',
+    hardwareCurrent > maxCurrent ? `current limit ${number(hardwareCurrent)} A > ${number(maxCurrent)} A` : '',
+    hardwareOvp > maxOvp ? `OVP ${number(hardwareOvp)} V > ${number(maxOvp)} V` : '',
+  ].filter(Boolean)
   useEffect(() => {
     if (settingsDirty) return
-    setVoltage(Number(device.state.voltage_v ?? 0))
-    setCurrent(Number(device.state.current_limit_a ?? 0))
+    setVoltage(Math.min(Number(device.state.voltage_v ?? 0), maxVoltage))
+    setCurrent(Math.min(Number(device.state.current_limit_a ?? 0), maxCurrent))
     setOvpEnabled(Boolean(device.state.ovp_enabled ?? true))
-    setOvpLevel(Number(device.state.ovp_level_v ?? 12))
+    setOvpLevel(Math.min(Number(device.state.ovp_level_v ?? maxOvp), maxOvp))
     setOcpEnabled(Boolean(device.state.ocp_enabled ?? true))
     setDmmFunction(device.state.function === 'RES' ? 'RES' : 'DCV')
     setDmmRange(String(device.state.range ?? 'AUTO'))
@@ -80,7 +99,7 @@ export default function MultiInstrumentPanel({ device }: Props) {
     // Keep fgenChannel as operator-owned UI state. device.state.channel is only
     // the last channel read by the backend; mirroring it here makes each read
     // switch the selection and trigger another read.
-  }, [device.device_id, device.state, settingsDirty])
+  }, [device.device_id, device.state, settingsDirty, maxVoltage, maxCurrent, maxOvp])
 
   const run = async (operation: () => Promise<Payload>, onSuccess?: (result: Payload) => void) => {
     setBusy(true)
@@ -97,6 +116,16 @@ export default function MultiInstrumentPanel({ device }: Props) {
 
   // One-click remedies for the safety interlocks, offered next to the refusal.
   const quickFix = (() => {
+    if (device.type === 'psu' && /allowed range from limits\.yaml/i.test(error) && psuOverLimits.length) {
+      return { label: 'Apply in-limit PSU settings', action: async () => {
+        const result = await send(`${api}/configure`, 'POST', {
+          voltage_v: Math.min(voltage, maxVoltage), current_limit_a: Math.min(current, maxCurrent),
+          ovp_enabled: ovpEnabled, ovp_level_v: Math.min(ovpLevel, maxOvp), ocp_enabled: ocpEnabled,
+        })
+        setSettingsDirty(false)
+        return result
+      } }
+    }
     if (/configured for resistance/i.test(error)) {
       return { label: 'Switch DMM to DCV', action: () => send('/api/v1/dmm/dmm/configure', 'POST', { function: 'DCV', range_value: 'AUTO' }) }
     }
@@ -246,6 +275,7 @@ export default function MultiInstrumentPanel({ device }: Props) {
             <RotaryKnob editable label="Current Limit" value={current} min={0} max={1} step={0.01} accent="#79cfff" format={(value) => `${number(value)} A`} onChange={editNumber(setCurrent)} />
           </div>
           <div className="device-toolbar-row psu-numeric-settings"><label className="instrument-field">Voltage numeric setpoint · V<input type="number" min="0" max="12" step="0.01" value={voltage} onChange={(event) => { setVoltage(Number(event.target.value)); setSettingsDirty(true) }} /></label><label className="instrument-field">Current limit numeric · A<input type="number" min="0" max="1" step="0.01" value={current} onChange={(event) => { setCurrent(Number(event.target.value)); setSettingsDirty(true) }} /></label></div>
+          {psuOverLimits.length > 0 && <p className="instrument-hint">Instrument settings are above the bench limits ({psuOverLimits.join(', ')}). The form shows in-limit values: press APPLY OUTPUT SETTINGS before turning the output on.</p>}
           <div className="device-toolbar-row device-settings-footer"><button className="instrument-action accent-action" disabled={busy} onClick={() => void run(() => send(`${api}/configure`, 'POST', { voltage_v: voltage, current_limit_a: current, ovp_enabled: ovpEnabled, ovp_level_v: ovpLevel, ocp_enabled: ocpEnabled }), () => setSettingsDirty(false))}><Settings2 size={14} /> APPLY OUTPUT SETTINGS</button><button className="instrument-action" disabled={busy} onClick={() => void run(() => send(`${api}/state`, 'GET'), () => setSettingsDirty(false))}><RefreshCw size={14} /> SYNC</button></div>
         </section>
         <section className="device-control-section protection-panel">

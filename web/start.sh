@@ -16,11 +16,23 @@ else
   PYTHON="python3"
 fi
 
-"$PYTHON" -m uvicorn web.api:app --host 0.0.0.0 --port 8000 &
+# Network exposure: the instruments accept commands without a password, so the
+# API listens on loopback only (the Vite proxy and the OpenCode MCP proxy reach
+# it there) and the portal listens only on the isolated bench interface.
+# Override the portal address with BENCH_PORTAL_HOST (for example 127.0.0.1).
+PORTAL_HOST="${BENCH_PORTAL_HOST:-192.168.50.10}"
+if [[ "$PORTAL_HOST" != "127.0.0.1" && "$PORTAL_HOST" != "localhost" ]] \
+    && ! ip -o -4 addr show | grep -qw "inet ${PORTAL_HOST}/[0-9]*"; then
+  echo "Portal address $PORTAL_HOST is not configured on any interface." >&2
+  echo "Configure the bench port (192.168.50.10/24) or set BENCH_PORTAL_HOST=127.0.0.1." >&2
+  exit 1
+fi
+
+"$PYTHON" -m uvicorn web.api:app --host 127.0.0.1 --port 8000 &
 API_PID=$!
 # --strictPort: fail loudly if 5173 is taken instead of silently moving to
 # 5174+ while the browser keeps talking to an old server.
-(cd "$ROOT/web/frontend" && npm run dev -- --host 0.0.0.0 --strictPort) &
+(cd "$ROOT/web/frontend" && npm run dev -- --host "$PORTAL_HOST" --strictPort) &
 FRONTEND_PID=$!
 
 # npm starts sh, which starts the Vite node process; stop the whole tree so no

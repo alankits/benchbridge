@@ -69,15 +69,15 @@ Edit `.env` to choose the chat model and endpoint. The instrument addresses come
 ./web/start.sh hardware   # real instruments
 ```
 
-Open **<http://localhost:5173>**. From another machine on the same network use `http://<bench-pc-ip>:5173`. The script starts FastAPI on port 8000 and Vite on port 5173 (Vite proxies `/api` and `/ws` to FastAPI).
+Open **<http://192.168.50.10:5173>**, from the bench PC or from another machine on the bench network. The script starts FastAPI on `127.0.0.1:8000` (loopback only) and Vite on the bench address `192.168.50.10:5173`; Vite proxies `/api` and `/ws` to FastAPI. Neither listens on other interfaces such as Wi-Fi, because the instruments accept commands without a password. The script refuses to start if `192.168.50.10` is not configured. To use another address, set `BENCH_PORTAL_HOST` (for example `BENCH_PORTAL_HOST=127.0.0.1` on a development machine without the bench network).
 
 Stop with **Ctrl+C**: the script stops the API and the whole frontend process tree. The frontend uses `--strictPort`, so if port 5173 is already taken the start fails loudly instead of moving to another port. If that happens, an old BenchBridge is still running; stop it first.
 
 To run the two processes separately:
 
 ```bash
-BENCH_BACKEND=hardware ./.venv/bin/python -m uvicorn web.api:app --host 0.0.0.0 --port 8000
-cd web/frontend && npm run dev -- --host 0.0.0.0 --strictPort
+BENCH_BACKEND=hardware ./.venv/bin/python -m uvicorn web.api:app --host 127.0.0.1 --port 8000
+cd web/frontend && npm run dev -- --host 192.168.50.10 --strictPort
 ```
 
 ## Safety model
@@ -98,7 +98,7 @@ Safety is enforced by the server, not by the prompt. A request outside the limit
 
 - The DMM in resistance mode and any enabled source (PSU, FGEN, scope Gen Out) cannot coexist, in either order.
 - The PSU output can only be enabled while its overvoltage protection is on.
-- `bench.allow_simultaneous_sources` sets whether several sources may be on at once. It is `true` on this bench because each source drives a separate port; set it to `false` for a shared bus.
+- Only one source output may be on at a time: `bench.allow_simultaneous_sources` is `false`, so enabling a second source is refused until the active one is turned off. The check reads every other source's live state and refuses if any state cannot be read.
 
 When the portal refuses an action because of an interlock, the message has a one-click remedy next to it: **Switch DMM to DCV**, **Turn OVP on**, or **Turn all source outputs off**. The **Issues & Interlocks** panel shows the active rules and any conflicts.
 
@@ -139,6 +139,7 @@ Model choice: a small local model such as `qwen2.5:3b` works because of these sa
 | Variable | Purpose | Default |
 | --- | --- | --- |
 | `BENCH_BACKEND` | `sim` or `hardware` (the `start.sh` argument overrides it) | `sim` |
+| `BENCH_PORTAL_HOST` | Address the portal (Vite) listens on; `start.sh` checks it exists | `192.168.50.10` |
 | `BENCH_INVENTORY_PATH` | Instrument registry | `docs/inventory.yaml` |
 | `VISA_RESOURCE` | Override the scope address | from inventory |
 | `PSU_VISA_RESOURCE` | Override the PSU address | from inventory |
@@ -152,6 +153,8 @@ Model choice: a small local model such as `qwen2.5:3b` works because of these sa
 | `LLM_TEMPERATURE` | Sampling temperature | `0.1` |
 | `LLM_THINK` | Provider reasoning flag | `false` |
 | `LLM_KEEP_ALIVE` | Provider keep-alive | `15m` |
+| `LLM_MAX_TOKENS` | Reply budget per model request (reasoning models spend part of it on hidden reasoning) | `512` |
+| `LLM_REASONING_EFFORT` | Sent as `reasoning_effort` to hosted endpoints only (for example `low` for Groq `openai/gpt-oss-*`); unset sends nothing | unset |
 | `LLM_REQUEST_TIMEOUT_SECONDS` | Timeout for one model request | `60` |
 | `LLM_CHAT_TIMEOUT_SECONDS` | Time limit for one chat turn | `150` |
 | `BENCHBRIDGE_API_URL` | API used by the OpenCode MCP proxy | `http://127.0.0.1:8000` |

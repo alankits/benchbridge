@@ -19,7 +19,7 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Quer
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from openai import AsyncOpenAI, RateLimitError
+from openai import APIConnectionError, APIStatusError, AsyncOpenAI, RateLimitError
 from pydantic import BaseModel, Field
 from data import DataStore
 from drivers.broker import InstrumentBroker, normalize_device_id
@@ -55,6 +55,9 @@ MODEL = os.environ.get("LLM_MODEL", "qwen3:8b")
 BASE_URL = os.environ.get("LLM_BASE_URL", "http://localhost:11434/v1")
 API_KEY = os.environ.get("LLM_API_KEY", "ollama")
 LLM_REQUEST_TIMEOUT_SECONDS = max(1.0, float(os.environ.get("LLM_REQUEST_TIMEOUT_SECONDS", "60")))
+# Reply budget per model request. Reasoning models spend part of it on hidden
+# reasoning, so they may need more than the 512 default to finish a report.
+LLM_MAX_TOKENS = max(64, int(os.environ.get("LLM_MAX_TOKENS", "512")))
 LLM_CHAT_TIMEOUT_SECONDS = max(
     LLM_REQUEST_TIMEOUT_SECONDS,
     float(os.environ.get("LLM_CHAT_TIMEOUT_SECONDS", "150")),
@@ -93,6 +96,10 @@ def _tools_for_chat_prompt(tools: list[dict[str, Any]], message: str) -> list[di
         return tools
 
     allowed = {
+        # bench_devices stays available: the system prompt tells the model to
+        # use it, and hosted providers (Groq) reject a call to a tool that was
+        # not sent, failing the whole request.
+        "bench_devices",
         "scope_read_state", "scope_measure", "scope_waveform", "scope_screenshot",
         "scope_autoscale", "scope_set_timebase", "scope_set_channel",
         "scope_set_trigger", "scope_set_horizontal_position",
@@ -443,6 +450,78 @@ def _requested_dmm_settings(message: str) -> dict[str, Any]:
     return found
 
 
+def _single_si_values(text: str) -> dict[str, float]:
+    """{kind: SI value} for each unit kind that appears with exactly one value."""
+    by_kind: dict[str, set[float]] = {}
+    for match in _VALUE_WITH_UNIT.finditer(text):
+        unit = match.group("unit").lower()
+        kind, scale = _UNIT_KIND[unit]
+        if unit in {"vpp", "mvpp"}:
+            kind = "amplitude"
+        by_kind.setdefault(kind, set()).add(round(float(match.group("num")) * scale, 12))
+    return {kind: values.pop() for kind, values in by_kind.items() if len(values) == 1}
+
+
+def _requested_psu_settings(message: str) -> dict[str, float]:
+    """Explicit PSU voltage and current limit from the clauses that name the PSU."""
+    text = " ".join(clause for clause, _actionable in _device_clauses(message.lower(), "psu"))
+    # An OVP threshold is not the output voltage.
+    text = re.sub(r"\b(?:ovp|over[\s-]*voltage(?:\s+protection)?)\b\s*(?:level|threshold)?\s*"
+                  r"(?:at|of|to|=|:)?\s*\d+(?:\.\d+)?\s*m?v\b", " ", text)
+    values = _single_si_values(text)
+    found: dict[str, float] = {}
+    if "voltage" in values:
+        found["voltage_v"] = values["voltage"]
+    if "current" in values:
+        found["current_limit_a"] = values["current"]
+    return found
+
+
+_FGEN_FUNCTION_WORDS = {"sine": "SIN", "sin": "SIN", "square": "SQU", "ramp": "RAMP", "pulse": "PULS",
+                        "noise": "NOIS"}
+
+
+def _requested_fgen_settings(message: str) -> dict[str, Any]:
+    """Explicit function-generator settings from the clauses that name the generator."""
+    text = " ".join(clause for clause, _actionable in _device_clauses(message.lower(), "fgen"))
+    found: dict[str, Any] = {}
+    function = re.search(r"\b(sine|sin|square|ramp|pulse|noise)\b", text)
+    if function:
+        found["function"] = _FGEN_FUNCTION_WORDS[function.group(1)]
+    values = _single_si_values(text)
+    if "frequency" in values:
+        found["freq_hz"] = values["frequency"]
+    if "amplitude" in values:
+        found["vpp"] = values["amplitude"]
+    offset = (re.search(r"(-?\d+(?:\.\d+)?)\s*(mv|v)\s+(?:dc\s+)?offset\b", text)
+              or re.search(r"\boffset\s*(?:of|to|=|:|at)?\s*(-?\d+(?:\.\d+)?)\s*(mv|v)\b", text))
+    if offset:
+        found["offset_v"] = float(offset.group(1)) * (1e-3 if offset.group(2) == "mv" else 1.0)
+    if re.search(r"\bhigh[\s-]*z\b|\bhi[\s-]*z\b|\bhigh[\s-]*impedance\b", text):
+        found["load"] = "INF"
+    elif re.search(r"\b50\s*(?:ohms?|Ω)", text):
+        found["load"] = "50"
+    if not ({"freq_hz", "vpp"} & found.keys()):
+        return {}  # a bare "turn the generator on" requests no settings
+    channel = re.search(r"\b(?:ch|channel)\s*([12])\b", text)
+    if channel:
+        found["channel"] = int(channel.group(1))
+    return found
+
+
+# "Ensure active source outputs are OFF", "turn off all outputs": every source,
+# and only ever in the OFF direction.
+# "Ensure other active sources are OFF": the same, with "sources" as the noun.
+_ALL_SOURCES_OFF = re.compile(
+    r"\b(?:all|every|each|any|active|other|source)\b[^.;,\n]{0,30}\b(?:outputs?|sources)\b[^.;,\n]{0,25}"
+    r"\b(?:off|disabled?)\b"
+    r"|\b(?:turn|switch|shut)\s+off\b[^.;,\n]{0,25}\b(?:all|every|active|other|source)\b[^.;,\n]{0,15}"
+    r"\b(?:outputs?|sources)\b"
+    r"|\bdisable\b[^.;,\n]{0,25}\b(?:all|every|active|other|source)\b[^.;,\n]{0,15}\b(?:outputs?|sources)\b",
+    re.IGNORECASE,
+)
+
+
 _READING_TOOLS = {"scope_measure", "scope_waveform", "scope_screenshot", "scope_read_state", "scope_cursors_read",
                   "psu_measure", "psu_state", "dmm_read", "dmm_state", "fgen_state", "bench_devices", "bench_status"}
 
@@ -461,17 +540,101 @@ def _ok_calls(calls: list[dict[str, Any]], tool: str) -> list[dict[str, Any]]:
     return [call for call in calls if call.get("tool") == tool and call.get("status") == "ok"]
 
 
+def _ok_calls_any(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [call for call in calls if call.get("status") == "ok"
+            and not (isinstance(call.get("result"), dict) and call["result"].get("duplicate"))]
+
+
+_COMPANION_READ_TOOLS = frozenset({
+    "scope_measure", "scope_screenshot", "scope_read_state", "scope_waveform",
+    "psu_state", "psu_measure", "fgen_state", "dmm_state", "bench_devices", "bench_status",
+})
+_CHARACTERIZATION_QUANTITIES = ("frequency", "vpp", "vrms", "mean")
+_STATUS_OVERVIEW = re.compile(
+    r"\b(?:status|state|overview|health)\b.{0,60}\b(?:all|every|each|four|4|whole|entire)\b"
+    r"|\b(?:all|every|each|four|4)\b.{0,40}\b(?:devices?|instruments?)\b.{0,40}\b(?:status|state)\b",
+    re.IGNORECASE,
+)
+
+
+def _companion_reads(message: str, model_calls: list[tuple[str, dict[str, Any]]],
+                     calls: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
+    """Read-only calls to run alongside the model's own reads in the same step.
+
+    Hosted models (for example Groq openai/gpt-oss-*) issue one tool call per
+    request, so "characterise CH1" costs six model round trips and, on a
+    tokens-per-minute plan, minutes of waiting. When the model starts a
+    characterization or an all-device status check with a read, the readings
+    it will ask for next are known: run them now so the next request can be the
+    report. Only read-only tools are added, never while the model is changing
+    anything, and each still passes authorization, validation, and the audit log.
+    """
+    if not model_calls or any(name not in _COMPANION_READ_TOOLS for name, _args in model_calls):
+        return []
+    done = {(call.get("tool"), json.dumps(call.get("args", {}), sort_keys=True)) for call in calls}
+    planned = {(name, json.dumps(args, sort_keys=True)) for name, args in model_calls}
+    extra: list[tuple[str, dict[str, Any]]] = []
+
+    def add(name: str, args: dict[str, Any]) -> None:
+        key = (name, json.dumps(args, sort_keys=True))
+        if key not in done and key not in planned:
+            planned.add(key)
+            extra.append((name, args))
+
+    if re.search(r"\bcharacteri[sz]\w*", message, re.IGNORECASE):
+        channels: list[int] = []
+        for name, args in model_calls:
+            if name == "scope_measure" and isinstance(args.get("channel"), int) and args["channel"] not in channels:
+                channels.append(args["channel"])
+        for channel in channels:
+            for quantity in _CHARACTERIZATION_QUANTITIES:
+                add("scope_measure", {"channel": channel, "quantity": quantity})
+        screenshot_taken = any(call.get("tool") == "scope_screenshot" for call in calls)
+        if channels and not screenshot_taken and not any(name == "scope_screenshot" for name, _ in model_calls):
+            add("scope_screenshot", {})
+    if _STATUS_OVERVIEW.search(message):
+        add("scope_read_state", {})
+        add("psu_state", {"device_id": "psu"})
+        add("fgen_state", {"device_id": "fgen", "channel": 1})
+        add("dmm_state", {"device_id": "dmm"})
+    return extra
+
+
 def _missing_requested_calls(message: str, calls: list[dict[str, Any]],
                              unhandled: list[str]) -> list[tuple[str, dict[str, Any]]]:
     """Explicit, exactly-parsed requests the model has not carried out this turn."""
     missing: list[tuple[str, dict[str, Any]]] = []
     text = message.lower()
+    # An enable refused only because its settings were not applied yet may be retried.
+    calls = [call for call in calls
+             if not (isinstance(call.get("result"), dict) and call["result"].get("configure_first"))]
     attempted = {(call.get("tool"), json.dumps(call.get("args", {}), sort_keys=True)) for call in calls}
 
     def add(tool: str, args: dict[str, Any]) -> None:
         if (tool, json.dumps(args, sort_keys=True)) not in attempted:
             missing.append((tool, args))
 
+    # "Ensure source outputs are OFF first": only while nothing has been turned
+    # on this turn, so a requested enable is never undone. The scope Gen Out is
+    # left to the single-source interlock: turning it off here would need its
+    # full configuration.
+    source_enabled = any(call.get("tool") in {"psu_output", "fgen_output", "scope_wgen"}
+                         and call.get("args", {}).get("enabled") is True for call in _ok_calls_any(calls))
+    if _ALL_SOURCES_OFF.search(text) and not source_enabled:
+        for tool, args in (("psu_output", {"device_id": "psu", "enabled": False}),
+                           ("fgen_output", {"device_id": "fgen", "enabled": False, "channel": 1}),
+                           ("fgen_output", {"device_id": "fgen", "enabled": False, "channel": 2})):
+            if not any(call["args"].get("enabled") is False
+                       and call["args"].get("channel", 1) == args.get("channel", 1)
+                       for call in _ok_calls(calls, tool)):
+                add(tool, args)
+    # PSU and function-generator settings with exact values, before any enable.
+    psu_settings = _requested_psu_settings(message)
+    if psu_settings and not _ok_calls(calls, "psu_configure"):
+        add("psu_configure", {"device_id": "psu", **psu_settings})
+    fgen_settings = _requested_fgen_settings(message)
+    if fgen_settings and not _ok_calls(calls, "fgen_configure"):
+        add("fgen_configure", {"device_id": "fgen", "channel": 1, **fgen_settings})
     # Scope settings with exact values.
     timebase = _requested_scope_timebase_s(message)
     if timebase is not None and not _ok_calls(calls, "scope_set_timebase"):
@@ -698,6 +861,10 @@ def _user_authorized_control(tool: str, arguments: dict[str, Any], message: str)
     if re.search(r"\b(?:do not|don't|never|without)\s+(?:change|modify|touch)\s+(?:any\s+)?(?:settings?|instruments?|devices?|outputs?|anything)\b", text):
         return False
 
+    if (tool in {"psu_output", "fgen_output"} and arguments.get("enabled") is False
+            and _ALL_SOURCES_OFF.search(text)):
+        return True
+
     family = (tool.split("_", 1)[0] if tool.startswith(("psu_", "fgen_", "dmm_"))
               else "wgen" if tool == "scope_wgen" else "scope")
     target = _AUTH_TARGETS[family]
@@ -711,8 +878,14 @@ def _user_authorized_control(tool: str, arguments: dict[str, Any], message: str)
         return False
 
     if tool in {"psu_output", "fgen_output"}:
-        desired = r"\b(?:on|enable|enabled|start)\b" if arguments.get("enabled") else r"\b(?:off|disable|disabled|stop)\b"
-        return any(re.search(desired, clause) and re.search(r"\b(?:output|out|turn|switch|enable|disable|start|stop|keep)\b", clause)
+        state = r"(?:on|enable|enabled|start)" if arguments.get("enabled") else r"(?:off|disable|disabled|stop)"
+        desired = rf"\b{state}\b"
+        # Terse commands: "on ch1 of fgen", "fgen ch1 on", "psu off".
+        named = rf"(?:{target}|\b(?:ch|channel)\s*[12]\b)"
+        terse = (rf"^\s*(?:please\s+)?{state}\b(?:\s+(?:the|of|for))*\s+{named}"
+                 rf"|{named}(?:\s+(?:ch|channel)\s*[12])?(?:\s+output)?\s+{state}\s*$")
+        return any((re.search(desired, clause) and re.search(r"\b(?:output|out|turn|switch|enable|disable|start|stop|keep)\b", clause))
+                   or (re.search(terse, clause.strip(" `*.!")) and not re.search(_READ_WORDS, clause))
                    for clause in clauses)
     if tool == "scope_wgen":
         if arguments.get("enabled"):
@@ -1232,6 +1405,8 @@ class Runtime:
             safety_refused: dict[str, dict[str, Any]] = {}
             dispatched_signatures: set[str] = set()
             configured_this_turn: dict[str, dict[str, Any]] = {}
+            requested_source_settings = {"psu_output": _requested_psu_settings(user_message),
+                                         "fgen_output": _requested_fgen_settings(user_message)}
             # Readings already taken since the last successful setting change,
             # keyed without incidental arguments such as waveform point counts.
             readings_taken: dict[str, Any] = {}
@@ -1289,7 +1464,7 @@ class Runtime:
                             tools=None if force_final else request_tools,
                             tool_choice=None if force_final else "auto",
                             parallel_tool_calls=False if force_final else True,
-                            max_tokens=512,
+                            max_tokens=LLM_MAX_TOKENS,
                             **llm_request_options(BASE_URL),
                         ),
                         timeout=min(LLM_REQUEST_TIMEOUT_SECONDS, remaining),
@@ -1314,6 +1489,13 @@ class Runtime:
                     })
                     raise
                 message = completion.choices[0].message
+                usage = getattr(completion, "usage", None)
+                logging.getLogger("uvicorn.error").info(
+                    "LLM request: model=%s tools=%d messages=%d prompt_tokens=%s completion_tokens=%s finish=%s",
+                    MODEL, 0 if force_final else len(request_tools), len(self.history),
+                    getattr(usage, "prompt_tokens", "?"), getattr(usage, "completion_tokens", "?"),
+                    getattr(completion.choices[0], "finish_reason", "?"),
+                )
                 unhandled = _unhandled_devices(user_message, turn_messages) if turn_messages else []
                 promised_more = bool(_CONTINUATION_PROMISE.search(_strip_tool_markup(message.content)))
                 synthetic_reads = (_missing_requested_calls(user_message, turn_messages, unhandled)
@@ -1455,6 +1637,13 @@ class Runtime:
                     if synthetic_resistance_call is not None:
                         calls.append(synthetic_resistance_call)
                     calls.extend(source_enables)
+
+                companions = _companion_reads(user_message, [parsed_call(call) for call in calls], turn_messages)
+                if companions:
+                    calls = list(calls) + [SimpleNamespace(
+                        id=f"companion-read-{len(turn_messages)}-{index}",
+                        function=SimpleNamespace(name=name, arguments=json.dumps(args)),
+                    ) for index, (name, args) in enumerate(companions)]
 
                 # Repeated writes in one model response are common on weaker
                 # models. Count only unique control requests toward the cap;
@@ -1705,6 +1894,19 @@ class Runtime:
                                 "duplicate": True,
                                 "blocked_by_call_id": previous_id,
                             }, name, args
+                        if (source_enable and name in {"psu_output", "fgen_output"}
+                                and requested_source_settings.get(name)
+                                and not any(key.startswith(f"{name.split('_', 1)[0]}_configure:")
+                                            for key in configured_this_turn)):
+                            # Never switch on an output still holding its old
+                            # settings when this prompt asked for new ones.
+                            instrument = "PSU" if name == "psu_output" else "function generator"
+                            return tool_call, {
+                                "status": "refused", "configure_first": True,
+                                "reason": f"{instrument} output not enabled: the settings this prompt requested "
+                                          f"({requested_source_settings[name]}) have not been applied yet. "
+                                          f"Configure the {instrument} first.",
+                            }, name, args
                         payload = await self.scope_tool(name, args, "llm")
                         if isinstance(payload, dict) and payload.get("status") == "ok":
                             successful_control_signatures[signature] = payload
@@ -1810,6 +2012,14 @@ class Runtime:
                     for tool, call_id in blocked_controls
                 ) + "."
                 final_reply = f"{final_reply}\n\n{blocked_text}" if final_reply else blocked_text
+            not_done = [
+                f"{tool}({', '.join(f'{key}={value}' for key, value in args.items() if key != 'device_id')})"
+                for tool, args in _missing_requested_calls(user_message, turn_messages, [])
+                if tool in _MUTATING_TOOLS
+            ]
+            if not_done:
+                final_reply = (f"{final_reply}\n\n" if final_reply else "") + (
+                    "Not done (requested, but no successful call this turn): " + "; ".join(not_done) + ".")
             for grounded_line in _grounded_summary(user_message, turn_messages):
                 if grounded_line not in final_reply:
                     final_reply = f"{final_reply}\n\n{grounded_line}" if final_reply else grounded_line
@@ -1870,9 +2080,21 @@ class Runtime:
             return
         if not isinstance(current, dict):
             return
+        # Front-panel settings can sit above the bench limits (for example OVP
+        # 22 V on a 12 V bench). A field the caller did not send is copied down
+        # to the limit, the protective direction, instead of making the whole
+        # request fail on a value nobody asked for.
+        ceilings = {}
+        if name == "psu_configure":
+            psu_limits = (self.safety_limits.get("devices") or {}).get("psu") or {}
+            ceilings = {"ovp_level_v": psu_limits.get("max_ovp_v"),
+                        "current_limit_a": psu_limits.get("max_current_limit_a")}
         for field in fields:
             if field not in args and current.get(field) is not None:
                 value = current[field]
+                ceiling = ceilings.get(field)
+                if ceiling is not None and isinstance(value, (int, float)) and value > ceiling:
+                    value = ceiling
                 if field == "load":
                     try:
                         value = normalize_fgen_load(value)
@@ -2401,6 +2623,46 @@ async def scope_websocket(websocket: WebSocket) -> None:
         runtime.websocket_clients.discard(websocket)
 
 
+def _llm_provider_error(exc: APIStatusError) -> JSONResponse:
+    """Turn a model-provider HTTP error into a structured, key-free JSON error.
+
+    Only the provider's own error message and code are returned (never the
+    request, headers, or a tool_use_failed generation), so the API key cannot
+    leak. The response is 502 because the failure is upstream of BenchBridge.
+    """
+    body = exc.body if isinstance(exc.body, dict) else {}
+    detail = body.get("error", body) if isinstance(body, dict) else {}
+    if not isinstance(detail, dict):
+        detail = {"message": str(detail)}
+    provider_code = str(detail.get("code") or detail.get("type") or "")
+    provider_message = str(detail.get("message") or exc.message or "")[:400]
+    status = exc.status_code
+    if status == 404 or provider_code == "model_not_found":
+        code, hint, retryable = "llm_model_not_found", f"Check LLM_MODEL in .env (currently {MODEL!r}).", False
+    elif status in {401, 403}:
+        code, hint, retryable = "llm_auth_failed", "Check LLM_API_KEY in .env.", False
+    elif provider_code == "tool_use_failed":
+        code, hint, retryable = ("llm_tool_call_failed",
+                                 "The model produced an invalid tool call; retry or choose a model with stronger tool calling.",
+                                 True)
+    else:
+        code, hint, retryable = "llm_provider_error", "The model provider rejected the request.", status >= 500
+    logging.warning("LLM provider error %s (%s): %s", status, provider_code or code, provider_message)
+    return JSONResponse(
+        status_code=502,
+        content={
+            "error": {
+                "code": code,
+                "message": f"Model provider returned HTTP {status}: {provider_message} {hint}".strip(),
+                "provider_status": status,
+                "provider_code": provider_code or None,
+                "model": MODEL,
+                "retryable": retryable,
+            }
+        },
+    )
+
+
 @app.post("/api/chat")
 async def post_chat(request: ChatRequest) -> dict[str, Any]:
     try:
@@ -2410,15 +2672,37 @@ async def post_chat(request: ChatRequest) -> dict[str, Any]:
             status_code=exc.status_code,
             content={"error": {"code": "bench_unavailable", "message": str(exc.detail)}},
         )
-    except RateLimitError:
+    except RateLimitError as exc:
+        body = exc.body if isinstance(exc.body, dict) else {}
+        detail = body.get("error", body) if isinstance(body, dict) else {}
+        provider_message = str(detail.get("message", "") if isinstance(detail, dict) else detail)[:400]
+        retry_after = exc.response.headers.get("retry-after") if exc.response is not None else None
+        logging.warning("LLM provider rate limit (retry-after=%s): %s", retry_after, provider_message)
         return JSONResponse(
             status_code=429,
             content={
                 "error": {
                     "code": "llm_rate_limited",
-                    "message": "The model provider is still rate limiting after two retries. Please retry shortly.",
+                    "message": "The model provider is still rate limiting after two retries. Please retry shortly."
+                               + (f" Provider: {provider_message}" if provider_message else ""),
                     "retryable": True,
                     "retries": 2,
+                    "retry_after_s": retry_after,
+                    "model": MODEL,
+                }
+            },
+        )
+    except APIStatusError as exc:
+        return _llm_provider_error(exc)
+    except APIConnectionError as exc:
+        logging.warning("LLM provider unreachable (%s)", type(exc).__name__)
+        return JSONResponse(
+            status_code=504,
+            content={
+                "error": {
+                    "code": "llm_unreachable",
+                    "message": f"Could not reach the model provider at {BASE_URL} after retries ({type(exc).__name__}).",
+                    "retryable": True,
                 }
             },
         )

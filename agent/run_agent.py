@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, RateLimitError
+from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, BadRequestError, RateLimitError
 from agent.config import load_project_env
 
 load_project_env()
@@ -126,22 +126,81 @@ async def create_chat_completion_with_retry(
     disconnected without sending a response"); retrying lets the restarted
     server answer. Timeouts are not retried so a slow model cannot stretch a
     chat turn past its deadline.
+
+    Hosted providers such as Groq enforce a tokens-per-minute window and say
+    when it frees up in a Retry-After header; a 429 waits at least that long
+    (capped by MAX_RETRY_AFTER_SECONDS). The caller's request timeout still
+    bounds the whole call, including these waits.
     """
-    for attempt in range(len(retry_delays) + 1):
+    tool_use_retried = False
+    attempt = 0  # rate-limit/connection retries used; a tool_use_failed retry is separate
+    while True:
         try:
             return await client.chat.completions.create(**kwargs)
+        except BadRequestError as exc:
+            # Groq rejects a generation whose tool call is malformed or names a
+            # tool that was not sent (code tool_use_failed). It is a sampling
+            # failure, not a bad request: retry once immediately.
+            if _provider_error_code(exc) != "tool_use_failed" or tool_use_retried:
+                raise
+            tool_use_retried = True
         except (RateLimitError, APIConnectionError) as exc:
             if isinstance(exc, APITimeoutError) or attempt >= len(retry_delays):
                 raise
-            await sleep(retry_delays[attempt])
-    raise AssertionError("unreachable")
+            delay = retry_delays[attempt]
+            if isinstance(exc, RateLimitError):
+                delay = max(delay, _retry_after_seconds(exc))
+            attempt += 1
+            await sleep(delay)
+
+
+MAX_RETRY_AFTER_SECONDS = 30.0
+
+
+def _provider_error_code(exc: Exception) -> str:
+    body = getattr(exc, "body", None)
+    detail = body.get("error", body) if isinstance(body, dict) else None
+    return str(detail.get("code") or "") if isinstance(detail, dict) else ""
+
+
+def _retry_after_seconds(exc: RateLimitError) -> float:
+    """Seconds the provider asked us to wait (Retry-After), plus a small margin; 0 if absent."""
+    response = getattr(exc, "response", None)
+    value = response.headers.get("retry-after") if response is not None else None
+    try:
+        seconds = float(value) if value is not None else 0.0
+    except ValueError:
+        return 0.0
+    if seconds <= 0:
+        return 0.0
+    return min(seconds + 0.5, MAX_RETRY_AFTER_SECONDS)
+
+
+def is_ollama_endpoint(base_url: str) -> bool:
+    """True for a local or Ollama endpoint; hosted APIs such as Groq are not."""
+    parsed = urlparse(base_url)
+    host = (parsed.hostname or "").lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    return host in {"localhost", "127.0.0.1", "::1"} or port == 11434 or "ollama" in host
 
 
 def llm_request_options(base_url: str) -> dict[str, Any]:
-    """Use low-latency Ollama options on Ollama endpoints only."""
+    """Use low-latency Ollama options on Ollama endpoints only.
+
+    Hosted OpenAI-compatible APIs (Groq, OpenAI, Gemini) reject or ignore the
+    Ollama-only think/keep_alive fields, so they are never sent there.
+    """
     options: dict[str, Any] = {"temperature": float(os.environ.get("LLM_TEMPERATURE", "0.1"))}
-    host = (urlparse(base_url).hostname or "").lower()
-    if host in {"localhost", "127.0.0.1", "::1"}:
+    reasoning_effort = os.environ.get("LLM_REASONING_EFFORT", "").strip().lower()
+    if reasoning_effort and not is_ollama_endpoint(base_url):
+        # Hosted reasoning models (for example Groq openai/gpt-oss-*) count
+        # hidden reasoning against max_tokens; "low" keeps replies complete.
+        # Opt-in, because providers reject it for non-reasoning models.
+        options["reasoning_effort"] = reasoning_effort
+    if is_ollama_endpoint(base_url):
         options["extra_body"] = {
             "think": os.environ.get("LLM_THINK", "false").lower() in {"1", "true", "yes"},
             "keep_alive": os.environ.get("LLM_KEEP_ALIVE", "15m"),

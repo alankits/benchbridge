@@ -385,7 +385,8 @@ def test_steps_the_model_skips_are_completed_through_the_normal_safety_path(monk
     assert by_tool["scope_set_timebase"][0]["args"] == {"scale_s": 0.001}
     assert by_tool["scope_set_channel"][0]["args"] == {"channel": 1, "scale_v": 0.5, "coupling": "DC"}
     assert by_tool["scope_set_trigger"][0]["args"] == {"channel": 1, "level_v": 0.5, "slope": "POS"}
-    assert by_tool["fgen_output"][0]["args"] == {"device_id": "fgen", "enabled": True, "channel": 1}
+    enables = [call for call in by_tool["fgen_output"] if call["args"].get("enabled")]
+    assert enables[0]["args"] == {"device_id": "fgen", "enabled": True, "channel": 1}
     assert by_tool["dmm_configure"][0]["args"]["function"] == "DCV"
     assert by_tool["dmm_configure"][0]["args"]["range_value"] == 10.0
     assert "dmm_read" in by_tool
@@ -614,3 +615,111 @@ def test_turn_on_ch3_is_carried_out_when_the_model_does_nothing(monkeypatch, tmp
     result, _service = _run_chat(monkeypatch, tmp_path, "turn on CH3 of the scope", [[("bench_devices", {})], ""])
     calls = [call for call in result["tool_calls"] if call["tool"] == "scope_set_channel"]
     assert calls and calls[-1]["args"] == {"channel": 3, "enabled": True} and calls[-1]["status"] == "ok"
+
+
+# The real bench PSU was left with front-panel settings above the bench limits.
+_OUT_OF_LIMIT_PSU_STATE = {"voltage_v": 0.0, "current_limit_a": 2.06, "ovp_enabled": True,
+                           "ovp_level_v": 22.0, "ocp_enabled": False}
+BACKTICK_FOUR_INSTRUMENT_PROMPT = FOUR_INSTRUMENT_PROMPT.replace(
+    "(psu, fgen, dmm, and scope)", "(`psu`, `fgen`, `dmm`, and `scope`)",
+).replace("Set psu", "Set `psu`").replace("Configure fgen", "Configure `fgen`").replace(
+    "Configure dmm", "Configure `dmm`").replace("Set scope", "Set `scope`")
+
+
+def test_psu_and_fgen_settings_are_parsed_from_the_four_instrument_prompt():
+    for prompt in (FOUR_INSTRUMENT_PROMPT, BACKTICK_FOUR_INSTRUMENT_PROMPT):
+        assert api._requested_psu_settings(prompt) == {"voltage_v": 3.3, "current_limit_a": 0.25}, prompt
+        assert api._requested_fgen_settings(prompt) == {
+            "function": "SIN", "freq_hz": 2000.0, "vpp": 1.5, "offset_v": 0.0, "load": "INF"}, prompt
+    assert api._requested_psu_settings("Set the PSU to 5 V with OVP at 6 V and 100 mA limit") == {
+        "voltage_v": 5.0, "current_limit_a": 0.1}
+    assert api._requested_fgen_settings("turn the function generator output on") == {}
+
+
+def test_generic_source_outputs_off_is_authorized_only_for_turning_off():
+    prompt = "1. Ensure active source outputs are OFF first.\n2. Set the scope CH1 to 1 V/div."
+    assert api._user_authorized_control("fgen_output", {"device_id": "fgen", "enabled": False, "channel": 1}, prompt)
+    assert api._user_authorized_control("psu_output", {"device_id": "psu", "enabled": False}, prompt)
+    assert not api._user_authorized_control("fgen_output", {"device_id": "fgen", "enabled": True, "channel": 1}, prompt)
+    assert not api._user_authorized_control("psu_output", {"device_id": "psu", "enabled": True}, prompt)
+
+
+def test_skipped_psu_and_fgen_configuration_is_done_before_the_output_is_enabled(monkeypatch, tmp_path):
+    api.runtime.broker.for_device("psu").state.update(_OUT_OF_LIMIT_PSU_STATE)
+    # The model only checks status, then stops without configuring anything.
+    result, _service = _run_chat(monkeypatch, tmp_path, BACKTICK_FOUR_INSTRUMENT_PROMPT,
+                                 [[("bench_devices", {})], ""])
+    calls = result["tool_calls"]
+    tools = [call["tool"] for call in calls]
+    psu = next(call for call in calls if call["tool"] == "psu_configure")
+    fgen = next(call for call in calls if call["tool"] == "fgen_configure")
+    enable = next(call for call in calls if call["tool"] == "fgen_output" and call["args"].get("enabled"))
+    assert psu["status"] == "ok", psu
+    assert psu["args"]["voltage_v"] == 3.3 and psu["args"]["current_limit_a"] == 0.25
+    # Out-of-limit OVP copied from the instrument is clamped to the bench limit, not refused.
+    assert psu["args"]["ovp_level_v"] == 12.0
+    assert fgen["status"] == "ok", fgen
+    assert (fgen["args"]["freq_hz"], fgen["args"]["vpp"], fgen["args"]["load"]) == (2000.0, 1.5, "INF")
+    assert enable["status"] == "ok"
+    assert tools.index("fgen_configure") < calls.index(enable)
+    # "Ensure active source outputs are OFF first" ran before anything was configured.
+    first_off = next(i for i, call in enumerate(calls)
+                     if call["tool"] in {"psu_output", "fgen_output"} and call["args"].get("enabled") is False)
+    assert calls[first_off]["status"] == "ok" and first_off < tools.index("psu_configure")
+    assert not any(call["tool"] == "psu_output" and call["args"].get("enabled") for call in calls)
+
+
+def test_fgen_output_is_not_enabled_before_the_requested_settings_are_applied(monkeypatch, tmp_path):
+    result, _service = _run_chat(
+        monkeypatch, tmp_path, "Configure the fgen for a 2 kHz, 1.5 Vpp sine wave and turn its output ON.",
+        [[("fgen_output", {"device_id": "fgen", "channel": 1, "enabled": True})]],
+    )
+    calls = result["tool_calls"]
+    first = calls[0]
+    assert first["tool"] == "fgen_output" and first["status"] == "refused"
+    assert "settings" in first["result"]["reason"]
+    # The bridge then applies the settings and enables the output in the right order.
+    tools = [call["tool"] for call in calls]
+    assert "fgen_configure" in tools
+    enables = [call for call in calls if call["tool"] == "fgen_output" and call["status"] == "ok"]
+    assert enables and tools.index("fgen_configure") < calls.index(enables[0])
+
+
+def test_reply_lists_requested_changes_that_were_not_made(monkeypatch, tmp_path):
+    result, _service = _run_chat(
+        monkeypatch, tmp_path, "Set the PSU to 50 V with a 0.1 A current limit.",
+        [[("bench_devices", {})]], final_text="The requested operations are complete.",
+    )
+    assert any(call["tool"] == "psu_configure" and call["status"] == "refused" for call in result["tool_calls"])
+    assert "Refused psu_configure" in result["reply"]
+
+
+def test_reply_says_which_requested_changes_were_not_made(monkeypatch, tmp_path):
+    monkeypatch.setattr(api, "MAX_TOOL_CALLS", 1)
+    result, _service = _run_chat(
+        monkeypatch, tmp_path, "Set the PSU to 3.3 V with a 0.25 A current limit, and set scope CH1 to 1 V/div.",
+        [[("scope_set_channel", {"channel": 1, "scale_v": 1.0})]],
+        final_text="The requested operations are complete.",
+    )
+    assert "Not done" in result["reply"] and "psu_configure(voltage_v=3.3, current_limit_a=0.25)" in result["reply"]
+
+
+def test_other_active_sources_off_then_psu_on_is_authorized():
+    prompt = ("Ensure other active sources are OFF first, turn the PSU (psu) output ON, "
+              "measure voltage and current, and include all [call_id: ...] citations.")
+    assert api._user_authorized_control("fgen_output", {"device_id": "fgen", "channel": 1, "enabled": False}, prompt)
+    assert api._user_authorized_control("psu_output", {"device_id": "psu", "enabled": True}, prompt)
+    assert not api._user_authorized_control("fgen_output", {"device_id": "fgen", "channel": 1, "enabled": True}, prompt)
+
+
+def test_terse_output_on_off_commands_are_authorized():
+    on = {"device_id": "fgen", "channel": 1, "enabled": True}
+    off = {"device_id": "fgen", "channel": 1, "enabled": False}
+    for prompt in ("on ch1 of fgen", "fgen ch1 on", "fgen on", "On CH1 of the function generator"):
+        assert api._user_authorized_control("fgen_output", on, prompt), prompt
+        assert not api._user_authorized_control("fgen_output", off, prompt), prompt
+    assert api._user_authorized_control("fgen_output", off, "off ch1 of fgen")
+    assert api._user_authorized_control("psu_output", {"device_id": "psu", "enabled": True}, "psu on")
+    # Not output commands.
+    for prompt in ("set the fgen to 1 kHz", "measure the fgen frequency on ch1", "what is on ch1 of fgen?"):
+        assert not api._user_authorized_control("fgen_output", on, prompt), prompt
