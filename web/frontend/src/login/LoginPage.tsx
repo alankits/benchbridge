@@ -3,24 +3,25 @@ import { ArrowRight, Eye, EyeOff, GraduationCap, Lock, ShieldCheck, User } from 
 import './login.css'
 
 export type Role = 'student' | 'admin'
-export interface Session { username: string; role: Role }
-
-// Lab accounts. This is a front-door gate for the portal on the isolated bench
-// network, not server-side security: change these before a demo.
-const ACCOUNTS: Record<Role, { username: string; password: string }> = {
-  student: { username: 'student', password: 'kids@student' },
-  admin: { username: 'admin', password: 'kids@admin' },
-}
+// The server checks the password and keeps the session (an HttpOnly cookie);
+// this copy only remembers who is signed in and when the session ends.
+export interface Session { username: string; role: Role; expires_at: number | null }
 
 const SESSION_KEY = 'benchbridge.session'
 
 export function loadSession(): Session | null {
   try {
     const raw = sessionStorage.getItem(SESSION_KEY)
-    return raw ? (JSON.parse(raw) as Session) : null
+    const session = raw ? (JSON.parse(raw) as Session) : null
+    if (!session || (session.expires_at && session.expires_at * 1000 <= Date.now())) return null
+    return session
   } catch {
     return null
   }
+}
+
+export function saveSession(session: Session) {
+  sessionStorage.setItem(SESSION_KEY, JSON.stringify(session))
 }
 
 export function clearSession() {
@@ -89,26 +90,36 @@ export default function LoginPage({ onLogin }: { onLogin: (session: Session) => 
     setError('')
   }
 
-  function submit(event: FormEvent) {
+  async function submit(event: FormEvent) {
     event.preventDefault()
     const name = username.trim().toLowerCase()
-    const account = ACCOUNTS[role]
     if (!name || !password) {
       setError('Enter your username and password.')
       setShake((s) => s + 1)
       return
     }
-    if (name !== account.username || password !== account.password) {
-      const other: Role = role === 'admin' ? 'student' : 'admin'
-      const isOther = name === ACCOUNTS[other].username && password === ACCOUNTS[other].password
-      setError(isOther ? `That is a${other === 'admin' ? 'n admin' : ' student'} account — switch the tab above.` : 'Those credentials do not match. Try again.')
-      setShake((s) => s + 1)
-      return
-    }
     setBusy(true)
-    const session: Session = { username: account.username, role }
-    sessionStorage.setItem(SESSION_KEY, JSON.stringify(session))
-    window.setTimeout(() => onLogin(session), 650)
+    let failure = ''
+    try {
+      const response = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: name, password, role }),
+      })
+      const body = await response.json().catch(() => ({}))
+      if (response.ok) {
+        const session: Session = { username: body.username, role: body.role, expires_at: body.expires_at ?? null }
+        saveSession(session)
+        window.setTimeout(() => onLogin(session), 650)
+        return
+      }
+      failure = typeof body.detail === 'string' ? body.detail : 'Those credentials do not match. Try again.'
+    } catch {
+      failure = 'The bench server is not answering. Check that BenchBridge is running.'
+    }
+    setBusy(false)
+    setError(failure)
+    setShake((s) => s + 1)
   }
 
   return (

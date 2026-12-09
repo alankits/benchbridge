@@ -16,7 +16,7 @@ import time
 from types import SimpleNamespace
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Query
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -29,6 +29,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from agent.config import load_project_env
 from safety import SafetyValidator, normalize_fgen_load
+from web.auth import COOKIE_NAME, Auth, LoginError
 
 load_project_env()
 
@@ -50,6 +51,8 @@ from agent.run_agent import (
 
 ROOT = Path(__file__).resolve().parents[1]
 SCREENSHOT_DIR = ROOT / "data" / "screenshots"
+AUTH = Auth(token_path=ROOT / "data" / "api_token")
+AUTH_CHECK_INTERVAL_S = 10.0
 DB_PATH = Path(os.environ.get("BENCH_DB_PATH", str(ROOT / "data" / "bench.db"))).resolve()
 BACKEND = os.environ.get("BENCH_BACKEND", "sim")
 # Runbook C: after this many safety refusals in one chat turn the agent must
@@ -2381,12 +2384,40 @@ def _set_audit_source(result: dict[str, Any], source: str) -> None:
             logging.exception("Could not tag audit source for call %s", call_id)
 
 
+async def _switch_off_when_unattended(reason: str) -> None:
+    """Nobody is signed in any more: switch every source off."""
+    if not AUTH.enabled or AUTH.active_count() or runtime.session is None:
+        return
+    try:
+        result = await runtime.scope_tool("all_off", {}, "system")
+        logging.getLogger("benchbridge.auth").warning("%s: all sources switched off (%s)", reason, result.get("status"))
+    except Exception as exc:  # the watchdog and the startup protection still apply
+        logging.getLogger("benchbridge.auth").error("%s: all_off failed: %s", reason, exc)
+
+
+async def _session_expiry_loop() -> None:
+    while True:
+        await asyncio.sleep(AUTH_CHECK_INTERVAL_S)
+        expired = AUTH.pop_expired()
+        if expired:
+            await _switch_off_when_unattended(
+                "Session time limit reached for " + ", ".join(sorted({s.username for s in expired})))
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    if AUTH.enabled:
+        AUTH.write_service_token()
+        for role in AUTH.using_default_passwords:
+            logging.getLogger("benchbridge.auth").warning(
+                "BENCH_%s_PASSWORD is not set: the %s account uses the old default password. Set it in .env.",
+                role.upper(), role)
     await runtime.start()
+    expiry_task = asyncio.create_task(_session_expiry_loop())
     try:
         yield
     finally:
+        expiry_task.cancel()
         await runtime.close()
 
 
@@ -2405,6 +2436,13 @@ async def capture_audit_source(request, call_next):
         _request_source.reset(token)
 
 
+@app.middleware("http")
+async def require_login(request: Request, call_next):
+    if not AUTH.allowed(request.url.path, request.cookies.get(COOKIE_NAME), request.headers.get("Authorization")):
+        return JSONResponse({"detail": "Sign in required (session missing or expired)."}, status_code=401)
+    return await call_next(request)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -2414,6 +2452,48 @@ app.add_middleware(
 )
 SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/screenshots", StaticFiles(directory=SCREENSHOT_DIR), name="screenshots")
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
+    role: Literal["student", "admin"] | None = None
+
+
+def _session_body(session: Any) -> dict[str, Any]:
+    return {"username": session.username, "role": session.role,
+            "expires_at": session.expires_at, "session_minutes": AUTH.session_s / 60.0}
+
+
+@app.post("/api/auth/login")
+async def auth_login(request: LoginRequest) -> JSONResponse:
+    try:
+        token, session = await asyncio.to_thread(AUTH.login, request.username, request.password, request.role)
+    except LoginError as exc:
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+    response = JSONResponse(_session_body(session))
+    response.set_cookie(COOKIE_NAME, token, max_age=int(AUTH.session_s), httponly=True, samesite="strict", path="/")
+    return response
+
+
+@app.get("/api/auth/me")
+async def auth_me(request: Request) -> dict[str, Any]:
+    if not AUTH.enabled:
+        return {"username": "local", "role": "admin", "expires_at": None, "auth": "off"}
+    session = AUTH.session(request.cookies.get(COOKIE_NAME))
+    if session is None:
+        raise HTTPException(status_code=401, detail="Sign in required (session missing or expired).")
+    return _session_body(session)
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(request: Request) -> JSONResponse:
+    ended = AUTH.logout(request.cookies.get(COOKIE_NAME))
+    response = JSONResponse({"ok": True})
+    response.delete_cookie(COOKIE_NAME, path="/")
+    if ended is not None:
+        await _switch_off_when_unattended(f"{ended.username} logged out")
+    return response
 
 
 @app.get("/api/health")
@@ -2909,6 +2989,10 @@ async def scope_live_screen() -> Response:
 
 @app.websocket("/ws/scope")
 async def scope_websocket(websocket: WebSocket) -> None:
+    if AUTH.enabled and not AUTH.allowed("/ws/scope", websocket.cookies.get(COOKIE_NAME),
+                                         websocket.headers.get("Authorization")):
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
     runtime.websocket_clients.add(websocket)
     try:

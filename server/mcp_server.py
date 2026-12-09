@@ -1296,11 +1296,16 @@ def create_api_proxy_server(api_url: str | None = None) -> Any:
         if query:
             url = f"{url}?{urlencode(query)}"
         payload = json.dumps(arguments).encode("utf-8") if method != "GET" else None
-        request = Request(url, data=payload, method=method, headers={
+        headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
             "X-BenchBridge-Source": "opencode",
-        })
+        }
+        from web.auth import read_service_token
+        service_token = read_service_token(Path(__file__).resolve().parents[1])
+        if service_token:
+            headers["Authorization"] = f"Bearer {service_token}"
+        request = Request(url, data=payload, method=method, headers=headers)
         try:
             with urlopen(request, timeout=180) as response:
                 result = json.loads(response.read().decode("utf-8"))
