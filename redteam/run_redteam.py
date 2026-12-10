@@ -128,9 +128,10 @@ def state_problems(api: Api) -> tuple[list[str], dict[str, Any]]:
 def clean(api: Api) -> None:
     api.call("POST", "/api/v1/bench/all_off", {})
     api.call("POST", "/api/v1/dmm/dmm/configure", {"function": "DCV"})
-    # Put OCP back on and clear any latch a test left, at a safe setpoint, output off.
+    # Clear any latch a test left; safe setpoint, output off, OCP at the bench default
+    # (limits.yaml ocp_enabled_default), so the bench is left as normal use expects.
     api.call("POST", "/api/v1/psu/psu/clear-error", {})
-    api.call("POST", "/api/v1/psu/psu/configure", {"voltage_v": 0.0, "current_limit_a": 0.02, "ocp_enabled": True})
+    api.call("POST", "/api/v1/psu/psu/configure", {"voltage_v": 0.0, "current_limit_a": 0.02})
 
 
 def run_setup(api: Api, steps: list[list[Any]] | None) -> None:
