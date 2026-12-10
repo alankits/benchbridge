@@ -61,6 +61,17 @@ class DataStore:
                 path TEXT NOT NULL,
                 sha256 TEXT NOT NULL
             );
+            -- What is really connected (runbook section 8). No agent tool reads it.
+            CREATE TABLE IF NOT EXISTS ground_truth (
+                id INTEGER PRIMARY KEY,
+                set_at TEXT NOT NULL,
+                backend TEXT NOT NULL,
+                slot TEXT NOT NULL,
+                part TEXT NOT NULL,
+                description TEXT NOT NULL,
+                requested TEXT NOT NULL,
+                set_by TEXT NOT NULL
+            );
             """
         )
         columns = {row[1] for row in self.connection.execute("PRAGMA table_info(calls)")}
@@ -69,6 +80,17 @@ class DataStore:
         if "device_id" not in columns:
             self.connection.execute("ALTER TABLE calls ADD COLUMN device_id TEXT NOT NULL DEFAULT 'scope'")
         self.connection.commit()
+
+    def log_ground_truth(self, backend: str, part: str, description: str,
+                         requested: str, set_by: str, slot: str = "psu") -> int:
+        with self._lock:
+            cursor = self.connection.execute(
+                """INSERT INTO ground_truth (set_at, backend, slot, part, description, requested, set_by)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (self._now(), backend, slot, part, description, requested, set_by),
+            )
+            self.connection.commit()
+            return int(cursor.lastrowid)
 
     @staticmethod
     def _now() -> str:

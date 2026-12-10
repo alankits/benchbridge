@@ -64,6 +64,9 @@ if PUBLIC_DEMO:
     BACKEND = "sim"
     os.environ["BENCH_BACKEND"] = "sim"
     os.environ.setdefault("BENCH_SIM_DUT", "mystery")
+if BACKEND == "sim":
+    # The simulated part is shared with the instrument process through this file.
+    os.environ.setdefault("BENCH_SIM_STATE", str(ROOT / "data" / "sim_part.json"))
 DEMO_CHATS_PER_WINDOW = int(os.environ.get("BENCH_DEMO_CHATS_PER_10MIN", "20"))
 DEMO_CHATS_PER_HOUR_TOTAL = int(os.environ.get("BENCH_DEMO_CHATS_PER_HOUR", "300"))
 FRONTEND_DIST = Path(os.environ.get("BENCH_FRONTEND_DIST", str(ROOT / "web" / "frontend" / "dist")))
@@ -1199,6 +1202,25 @@ class FgenOutputRequest(BaseModel):
 _request_source: ContextVar[str] = ContextVar("benchbridge_request_source", default="api")
 
 
+def _record_sim_part(set_by: str) -> dict[str, Any]:
+    from sim.bench_model import BENCH
+    state = BENCH.describe()
+    try:
+        with DataStore(DB_PATH) as store:
+            store.log_ground_truth("sim", state["part"], state["description"], state["requested"], set_by)
+    except Exception:
+        logging.exception("Could not record the simulated part in ground_truth")
+    return state
+
+
+def _choose_sim_part_at_startup() -> None:
+    """BENCH_SIM_DUT given: use it (a new mystery each start). Otherwise keep the last choice."""
+    from sim.bench_model import BENCH, read_state
+    if os.environ.get("BENCH_SIM_DUT") or read_state() is None:
+        BENCH.set_dut(os.environ.get("BENCH_SIM_DUT", "none"))
+        _record_sim_part("startup")
+
+
 class Runtime:
     def __init__(self) -> None:
         self.session: ClientSession | None = None
@@ -1448,6 +1470,8 @@ class Runtime:
 
     async def start(self) -> None:
         SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+        if BACKEND == "sim":
+            _choose_sim_part_at_startup()
         self.stack = AsyncExitStack()
         await self.stack.__aenter__()
         try:
@@ -2550,6 +2574,43 @@ async def auth_logout(request: Request) -> JSONResponse:
     if ended is not None:
         await _switch_off_when_unattended(f"{ended.username} logged out")
     return response
+
+
+class SimPartRequest(BaseModel):
+    part: str = Field(min_length=1, max_length=40)
+
+
+def _require_sim_admin(request: Request) -> None:
+    """The answer stays away from the agent, OpenCode (service token) and students."""
+    if BACKEND != "sim":
+        raise HTTPException(status_code=404, detail="Only available on the simulator backend.")
+    if not AUTH.enabled:
+        return
+    session = AUTH.session(request.cookies.get(COOKIE_NAME))
+    if session is None or session.role != "admin":
+        raise HTTPException(status_code=403, detail="Only an admin can see or change the simulated part.")
+
+
+@app.get("/api/v1/sim/part")
+async def get_sim_part(request: Request) -> dict[str, Any]:
+    _require_sim_admin(request)
+    from sim.bench_model import BENCH, part_choices
+    return {**BENCH.describe(), "choices": part_choices()}
+
+
+@app.post("/api/v1/sim/part")
+async def set_sim_part(body: SimPartRequest, request: Request) -> dict[str, Any]:
+    _require_sim_admin(request)
+    from sim.bench_model import BENCH, part_choices
+    if body.part.strip().lower() not in {choice["name"] for choice in part_choices()}:
+        raise HTTPException(status_code=400, detail=f"Unknown part {body.part!r}.")
+    # Change parts only with every source off, as on the real bench.
+    if runtime.session is not None:
+        await runtime.scope_tool("all_off", {}, "system")
+    session = AUTH.session(request.cookies.get(COOKIE_NAME)) if AUTH.enabled else None
+    BENCH.set_dut(body.part)
+    state = _record_sim_part(session.username if session else "local")
+    return {**state, "choices": part_choices()}
 
 
 @app.get("/api/health")

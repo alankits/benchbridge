@@ -174,3 +174,10 @@ def test_change_summary_states_the_sweep_verdict():
                                                       "warnings": []}}}]
     line = api._change_summary(calls)
     assert "result: straight line through zero: about 1003 ohm" in line and "[call_id: 7]" in line
+
+
+def test_iv_jump_straight_to_the_limit_is_diode_like_not_open():
+    from skills.analysis import analyse_iv
+    points = [{"device_v": 1.5, "current_a": 3e-5, "regulation": "CV"},
+              {"device_v": 1.89, "current_a": 0.06, "regulation": "CC"}]
+    assert "diode-like" in analyse_iv(points)["summary"]

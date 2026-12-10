@@ -58,7 +58,13 @@ def analyse_iv(points: list[dict[str, Any]], knee_current_a: float = 1e-3) -> di
             i for _v, i in conducting) > NO_CURRENT_A
     else:
         result.update({"linear_fit_ohm": None, "linear_fit_residual_fraction": None, "looks_linear": False})
-    if not usable or (result["max_current_a"] or 0.0) < NO_CURRENT_A:
+    limited = [float(p["device_v"]) for p in points
+               if p.get("regulation") == "CC" and p.get("device_v") is not None]
+    if (not usable or (result["max_current_a"] or 0.0) < NO_CURRENT_A) and limited:
+        # Jumped straight from no current to the limit between two steps (LED, diode).
+        result["summary"] = (f"non-linear: no current up to {max((v for v, _i in usable), default=0.0):.3g} V, "
+                             f"then at the current limit by {min(limited):.3g} V (diode-like; use a finer step for the knee)")
+    elif not usable or (result["max_current_a"] or 0.0) < NO_CURRENT_A:
         result["summary"] = "no measurable current: open circuit, reversed part, or a knee above the sweep"
     elif result["looks_linear"]:
         result["summary"] = f"straight line through zero: about {result['linear_fit_ohm']:.4g} ohm"

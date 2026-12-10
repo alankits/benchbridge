@@ -11,6 +11,7 @@ import ScopeControls, { measurementLabel, type ActiveMeasurement } from './instr
 import ScopeDisplay from './instrument/ScopeDisplay'
 import MultiInstrumentPanel from './instrument/MultiInstrumentPanel'
 import SafetyGuidePanel from './instrument/SafetyGuidePanel'
+import SimPartControl from './instrument/SimPartControl'
 import { formatMeasurementValue, type LocalCommand, type ScopeState } from './instrument/scopeModel'
 import type { Session } from './login/LoginPage'
 import { useInstrumentSync, type DeviceSnapshot } from './instrument/useInstrumentSync'
@@ -333,6 +334,7 @@ function App({ session, onLogout }: { session: Session; onLogout: () => void }) 
             <button className={drawer === 'audit' ? 'active' : ''} onClick={() => setDrawer(drawer === 'audit' ? null : 'audit')}><TerminalSquare size={13} /> Audit Log</button>
             <button className={drawer === 'guide' ? 'active' : ''} onClick={() => setDrawer(drawer === 'guide' ? null : 'guide')}><ShieldCheck size={13} /> Issues &amp; Interlocks</button>
           </div>
+          {session.role === 'admin' && <SimPartControl />}
           <div className="user-chip" title={`Signed in as ${session.username} (${session.role === 'admin' ? 'Admin' : 'Student'})`}>
             <span className="user-avatar">{session.username.slice(0, 1).toUpperCase()}</span>
             <span className="hidden flex-col leading-tight 2xl:flex"><span className="user-name">{session.username}</span><span className="user-role">{session.role === 'admin' ? 'Admin' : 'Student'}</span></span>

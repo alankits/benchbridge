@@ -12,15 +12,23 @@ connected), so nothing changes unless a part is chosen. "mystery" picks a
 random two-terminal part (seed BENCH_SIM_SEED) for Demo A practice.
 
 Every measured value gets 0.5 percent random noise, as the plan asks.
+
+Shared choice: when BENCH_SIM_STATE names a file (the API sets it for the
+simulator backend), the chosen part is kept there, so the API process (admin
+panel) and the instrument process agree, and a restart keeps the same part
+until a new one is chosen. No agent tool reads this file.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import cmath
+import json
 import math
 import os
+from pathlib import Path
 import random
+import time
 from typing import Any, Callable
 
 THERMAL_VOLTAGE_V = 0.025852
@@ -96,6 +104,23 @@ def _noisy(value: float, rng: random.Random) -> float:
     return value * (1.0 + rng.gauss(0.0, NOISE_FRACTION)) if value else 0.0
 
 
+def _state_path() -> Path | None:
+    value = os.environ.get("BENCH_SIM_STATE", "").strip()
+    return Path(value) if value else None
+
+
+def read_state() -> dict[str, Any] | None:
+    """The shared choice, or None when sharing is off or nothing was chosen yet."""
+    path = _state_path()
+    if path is None:
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and (data.get("part") in MODELS or data.get("part") == "none") else None
+
+
 class SimBench:
     """Shared state that ties the simulated instruments to one simulated part."""
 
@@ -104,25 +129,68 @@ class SimBench:
         self.psu: Any = None
         self.scope: Any = None
         self.rng = random.Random(os.environ.get("BENCH_SIM_SEED"))
-        self.dut: DeviceModel | None = None
-        self.set_dut(os.environ.get("BENCH_SIM_DUT", "none"))
+        self._dut: DeviceModel | None = None
+        self._state_mtime: tuple[int, int] | None = None
+        self.requested = "none"
+        shared = read_state()
+        if shared is not None:
+            self._load(shared)
+        else:
+            self.set_dut(os.environ.get("BENCH_SIM_DUT", "none"))
 
     # -- configuration -----------------------------------------------------
+    @property
+    def dut(self) -> DeviceModel | None:
+        path = _state_path()
+        if path is not None:
+            try:
+                info = path.stat()
+                mtime = (info.st_ino, info.st_mtime_ns)   # every save is a new file (new inode)
+            except OSError:
+                mtime = None
+            if mtime is not None and mtime != self._state_mtime:
+                shared = read_state()
+                if shared is not None:
+                    self._load(shared)
+                self._state_mtime = mtime
+        return self._dut
+
+    def _load(self, shared: dict[str, Any]) -> None:
+        part = shared.get("part")
+        self._dut = MODELS.get(part) if part != "none" else None
+        self.requested = str(shared.get("requested") or part)
+
     def set_dut(self, name: str | None) -> DeviceModel | None:
         key = (name or "none").strip().lower()
         if key in {"", "none"}:
-            self.dut = None
+            chosen = None
         elif key == "mystery":
-            self.dut = MODELS[self.rng.choice(TWO_TERMINAL_MYSTERY)]
+            chosen = MODELS[self.rng.choice(TWO_TERMINAL_MYSTERY)]
         elif key in MODELS:
-            self.dut = MODELS[key]
+            chosen = MODELS[key]
         else:
             raise ValueError(f"Unknown simulated part {name!r}; choose one of {sorted(MODELS)} or 'mystery'")
-        return self.dut
+        self._dut, self.requested = chosen, key or "none"
+        path = _state_path()
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(self.describe(refresh=False)), encoding="utf-8")
+            temporary.replace(path)
+            info = path.stat()
+            self._state_mtime = (info.st_ino, info.st_mtime_ns)
+        return chosen
+
+    def describe(self, refresh: bool = True) -> dict[str, Any]:
+        part = self.dut if refresh else self._dut   # refresh: pick up a choice made by the other process
+        return {"part": part.name if part else "none", "requested": self.requested,
+                "kind": part.kind if part else "none",
+                "description": part.description if part else "nothing connected", "set_at": time.time()}
 
     @property
     def active(self) -> bool:
         return self.dut is not None
+
 
     # -- AC path -----------------------------------------------------------
     def stimulus(self) -> dict[str, Any] | None:
@@ -209,5 +277,11 @@ class SimBench:
                                                             self.psu.output_enabled)
         return _noisy(voltage, self.rng)
 
+
+def part_choices() -> list[dict[str, str]]:
+    """Parts an admin can put on the simulated bench."""
+    return ([{"name": "mystery", "description": "random two-terminal part, hidden"},
+             {"name": "none", "description": "nothing connected"}]
+            + [{"name": model.name, "description": model.description} for model in MODELS.values()])
 
 BENCH = SimBench()

@@ -3,3 +3,5 @@
 import os
 
 os.environ.setdefault("BENCH_AUTH", "off")
+# Keep the simulated part per test process (no shared state file).
+os.environ.setdefault("BENCH_SIM_STATE", "")
