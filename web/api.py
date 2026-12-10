@@ -783,10 +783,20 @@ def _change_summary(calls: list[dict[str, Any]]) -> str:
                     f"output {'ON' if args.get('enabled') else 'OFF'}")
         elif tool == "all_off":
             text = "All source outputs OFF (PSU, FGEN CH1 and CH2, scope Gen Out)"
-        elif tool == "run_iv_sweep":
-            text = "I-V sweep on the PSU (output OFF at the end)"
-        elif tool == "run_freq_sweep":
-            text = "Frequency sweep on FGEN CH1 (output OFF at the end, scope timebase and V/div restored)"
+        elif tool in {"run_iv_sweep", "run_freq_sweep"}:
+            # The sweep's own verdict, word for word, so the reply always states
+            # the measured result whatever the model writes around it.
+            result = call.get("result") if isinstance(call.get("result"), dict) else {}
+            data = result.get("data", result) if isinstance(result.get("data", result), dict) else {}
+            analysis = data.get("analysis") if isinstance(data.get("analysis"), dict) else {}
+            verdict = str(analysis.get("summary") or "").split(" (sweep resolution")[0]
+            extra = "; ".join(str(item) for item in [analysis.get("stopped_early"), *(analysis.get("warnings") or [])] if item)
+            text = ("I-V sweep on the PSU (output OFF at the end)" if tool == "run_iv_sweep" else
+                    "Frequency sweep on FGEN CH1 (output OFF at the end, scope timebase and V/div restored)")
+            if verdict:
+                text += f": result: {verdict}"
+            if extra:
+                text += f" ({extra})"
         elif tool == "dmm_run":
             text = f"DMM continuous readings {'started' if args.get('running') else 'stopped'}"
         elif tool in _MUTATING_TOOLS:

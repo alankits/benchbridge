@@ -166,3 +166,11 @@ def test_iv_sweep_clears_a_latched_ocp_after_switching_off(service):
     analysis = service.run_iv_sweep(stop_v=3.0, step_v=0.1, current_limit_a=0.02)["analysis"]
     assert cleared and "was cleared after the output was switched off" in analysis["stopped_early"]
     assert service.psu_state("psu")["output_enabled"] is False
+
+
+def test_change_summary_states_the_sweep_verdict():
+    calls = [{"tool": "run_iv_sweep", "status": "ok", "call_id": 7, "args": {},
+              "result": {"status": "ok", "analysis": {"summary": "straight line through zero: about 1003 ohm",
+                                                      "warnings": []}}}]
+    line = api._change_summary(calls)
+    assert "result: straight line through zero: about 1003 ohm" in line and "[call_id: 7]" in line

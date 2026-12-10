@@ -79,7 +79,10 @@ refused setting does not imply that a previously active output was disabled:
 explicitly call the appropriate output tool with enabled=false when needed for
 a safe requested transition, and report that action with its call ID. When the user asks to turn
 everything off (all outputs, all sources, emergency stop), call all_off once. To start or stop
-continuous DMM readings, call dmm_run with running=true or false. Out-of-range settings must remain refused;
+continuous DMM readings, call dmm_run with running=true or false. To identify the
+part on the PSU (resistor, diode, LED, open), call run_iv_sweep once and base the answer on its
+analysis; do not configure the PSU step by step. To find a filter's type, cutoff or response between
+scope CH1 and CH2, call run_freq_sweep once. Out-of-range settings must remain refused;
 do not substitute a nearby value without the user's instruction. Resistance
 mode requires every source to be off and verified; do not attempt it while any
 source is active or unreachable. Once an output enable is refused because DMM
