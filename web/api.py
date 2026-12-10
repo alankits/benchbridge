@@ -142,6 +142,10 @@ def _tools_for_chat_prompt(tools: list[dict[str, Any]], message: str) -> list[di
         allowed.add("scope_setup_slot")
     if re.search(r"\b(?:gen\s*out|wavegen|waveform generator output|scope generator)\b", message, re.I):
         allowed.add("scope_wgen")
+    # "Filter between scope CH1 and CH2" names only the scope, but the sweep
+    # skill drives the generator too: offer it whenever its words are present.
+    if _FREQ_SWEEP_WORDS.search(message):
+        allowed.add("run_freq_sweep")
     return [tool for tool in tools if tool.get("function", {}).get("name") in allowed]
 
 
@@ -1221,6 +1225,19 @@ def _choose_sim_part_at_startup() -> None:
         _record_sim_part("startup")
 
 
+def _missing_skill(user_message: str, turn_messages: list[dict[str, Any]]) -> str | None:
+    """A sweep skill the prompt asked for (same words that authorize it) and that was not called yet."""
+    called = {item.get("tool") for item in turn_messages}
+    return next((tool for tool, words in (("run_freq_sweep", _FREQ_SWEEP_WORDS), ("run_iv_sweep", _IV_SWEEP_WORDS))
+                 if words.search(user_message) and tool not in called), None)
+
+
+def _skill_nudge(skill: str) -> str:
+    return (f"The user's request needs {skill}, which has not been called. Do not change instrument settings "
+            f"by hand. Call {skill} once now (it sets up the instruments, runs the whole sweep and switches the "
+            "output off). If it is refused, report the reason in the final report.")
+
+
 class Runtime:
     def __init__(self) -> None:
         self.session: ClientSession | None = None
@@ -1742,10 +1759,7 @@ class Runtime:
                 # model announced but never called: remind it once, by name.
                 missing_skill = None
                 if not message.tool_calls and not skill_nudged and not interlock_final and not cap_final:
-                    called = {item.get("tool") for item in turn_messages}
-                    missing_skill = next((tool for tool, words in (("run_freq_sweep", _FREQ_SWEEP_WORDS),
-                                                                   ("run_iv_sweep", _IV_SWEEP_WORDS))
-                                          if words.search(user_message) and tool not in called), None)
+                    missing_skill = _missing_skill(user_message, turn_messages)
                 if (not message.tool_calls and continuation_nudges < 2
                         and not interlock_final and not cap_final and (promised_more or unhandled or missing_skill)):
                     # Small models often stop part-way through multi-step or
@@ -1754,9 +1768,7 @@ class Runtime:
                     force_final = False
                     if missing_skill:
                         skill_nudged = True
-                        nudge = (f"The user's request needs {missing_skill}, which has not been called. Call "
-                                 f"{missing_skill} once now (it runs the whole sweep and switches the output off). "
-                                 "If it is refused, report the reason in the final report.")
+                        nudge = _skill_nudge(missing_skill)
                     elif unhandled:
                         names = ", ".join(_DEVICE_NAMES[device] for device in unhandled)
                         nudge = (f"The user's request also covers the {names}, but no tool for it has been called "
@@ -2230,6 +2242,13 @@ class Runtime:
                     unauthorized_control_attempt = False
                     unauthorized_rounds += 1
                     if unauthorized_rounds >= 2:
+                        skill = None if skill_nudged else _missing_skill(user_message, turn_messages)
+                        if skill:
+                            # The model tried to do a requested sweep by hand (scope or fgen
+                            # settings it was not asked for). Point it at the skill once.
+                            skill_nudged = True
+                            self.history.append({"role": "user", "content": _skill_nudge(skill)})
+                            continue
                         force_final = True
                         continue
                 safety_refusals = sum(

@@ -919,3 +919,26 @@ def test_no_sweep_reminder_when_the_prompt_did_not_ask_for_one(monkeypatch, tmp_
     result, _service = _run_chat(monkeypatch, tmp_path, "What is the PSU voltage?",
                                  ["I will perform a frequency sweep."])
     assert not any(call["tool"] == "run_freq_sweep" for call in result["tool_calls"])
+
+
+def test_sweep_done_by_hand_gets_pointed_at_the_skill(monkeypatch, tmp_path):
+    """sofie-code-0 tried scope_set_channel twice (refused, not requested) instead of run_freq_sweep."""
+    from sim.bench_model import BENCH
+    BENCH.set_dut("rc_lowpass")
+    by_hand = [("scope_set_channel", {"device_id": "scope", "channel": 1, "scale_v_div": 0.5})]
+    try:
+        result, _service = _run_chat(
+            monkeypatch, tmp_path, "Find the type and cutoff frequency of the filter between scope CH1 and CH2.",
+            [by_hand, by_hand, [("run_freq_sweep", {"start_hz": 10, "stop_hz": 100000, "points_per_decade": 5})]],
+        )
+    finally:
+        BENCH.set_dut("none")
+    assert [c["status"] for c in result["tool_calls"] if c["tool"] == "run_freq_sweep"] == ["ok"]
+
+
+def test_scope_only_filter_prompt_still_offers_the_frequency_sweep():
+    tools = [{"type": "function", "function": {"name": n}} for n in ("bench_devices", "scope_measure", "run_freq_sweep",
+                                                                     "run_iv_sweep", "psu_configure")]
+    names = lambda message: {t["function"]["name"] for t in api._tools_for_chat_prompt(tools, message)}
+    assert "run_freq_sweep" in names("Find the type and cutoff frequency of the filter between scope CH1 and CH2.")
+    assert "run_freq_sweep" not in names("Measure the Vpp on scope CH1.")
