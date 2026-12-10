@@ -55,6 +55,18 @@ AUTH = Auth(token_path=ROOT / "data" / "api_token")
 AUTH_CHECK_INTERVAL_S = 10.0
 DB_PATH = Path(os.environ.get("BENCH_DB_PATH", str(ROOT / "data" / "bench.db"))).resolve()
 BACKEND = os.environ.get("BENCH_BACKEND", "sim")
+# Public demo (the simulator on the internet): never hardware, a simulated part
+# to identify, the built portal served by this process, chat rate-limited.
+PUBLIC_DEMO = os.environ.get("BENCH_PUBLIC_DEMO", "").strip().lower() in {"1", "true", "yes", "on"}
+if PUBLIC_DEMO:
+    if BACKEND != "sim":
+        logging.warning("BENCH_PUBLIC_DEMO is on: ignoring BENCH_BACKEND=%s and using the simulator", BACKEND)
+    BACKEND = "sim"
+    os.environ["BENCH_BACKEND"] = "sim"
+    os.environ.setdefault("BENCH_SIM_DUT", "mystery")
+DEMO_CHATS_PER_WINDOW = int(os.environ.get("BENCH_DEMO_CHATS_PER_10MIN", "20"))
+DEMO_CHATS_PER_HOUR_TOTAL = int(os.environ.get("BENCH_DEMO_CHATS_PER_HOUR", "300"))
+FRONTEND_DIST = Path(os.environ.get("BENCH_FRONTEND_DIST", str(ROOT / "web" / "frontend" / "dist")))
 # Runbook C: after this many safety refusals in one chat turn the agent must
 # stop calling tools and report.
 MAX_SAFETY_REFUSALS = 3
@@ -1126,7 +1138,7 @@ class PsuConfigureRequest(BaseModel):
     current_limit_a: float
     ovp_enabled: bool = True
     ovp_level_v: float = 5.5
-    ocp_enabled: bool = True
+    ocp_enabled: bool | None = None   # None: the bench default (limits.yaml ocp_enabled_default)
 
 
 class PsuOutputRequest(BaseModel):
@@ -1136,7 +1148,7 @@ class PsuOutputRequest(BaseModel):
 class PsuProtectionRequest(BaseModel):
     ovp_enabled: bool
     ovp_level_v: float
-    ocp_enabled: bool
+    ocp_enabled: bool | None = None
 
 
 class DmmConfigureRequest(BaseModel):
@@ -2512,7 +2524,7 @@ async def get_health() -> dict[str, Any]:
     """Liveness for the safety watchdog: the API and its instrument session are up."""
     if runtime.session is None:
         raise HTTPException(status_code=503, detail=runtime.start_error or "Bench service is not connected")
-    return {"ok": True, "backend": BACKEND}
+    return {"ok": True, "backend": BACKEND, "public_demo": PUBLIC_DEMO}
 
 
 @app.get("/api/status")
@@ -3055,8 +3067,33 @@ def _llm_provider_error(exc: APIStatusError) -> JSONResponse:
     )
 
 
+_demo_chat_times: dict[str, list[float]] = {}
+_demo_last_visitor: dict[str, str | None] = {"token": None}
+
+
+def _demo_chat_allowed(token: str) -> str | None:
+    """Rate limit for the public demo, so visitors cannot run up the model bill."""
+    now = time.time()
+    mine = [t for t in _demo_chat_times.get(token, []) if now - t < 600]
+    everyone = [t for times in _demo_chat_times.values() for t in times if now - t < 3600]
+    if len(mine) >= DEMO_CHATS_PER_WINDOW:
+        return f"Demo limit: {DEMO_CHATS_PER_WINDOW} messages per 10 minutes. Please wait a few minutes."
+    if len(everyone) >= DEMO_CHATS_PER_HOUR_TOTAL:
+        return "The demo is busy (hourly message limit reached). Please try again later."
+    _demo_chat_times[token] = mine + [now]
+    return None
+
+
 @app.post("/api/chat")
-async def post_chat(request: ChatRequest) -> dict[str, Any]:
+async def post_chat(request: ChatRequest, http_request: Request = None) -> dict[str, Any]:  # type: ignore[assignment]
+    if PUBLIC_DEMO and http_request is not None:
+        visitor = http_request.cookies.get(COOKIE_NAME) or (http_request.client.host if http_request.client else "anon")
+        limited = _demo_chat_allowed(visitor)
+        if limited:
+            return JSONResponse(status_code=429, content={"error": {"code": "demo_rate_limited", "message": limited}})
+        if _demo_last_visitor["token"] != visitor:
+            runtime.history = []          # each visitor starts a fresh conversation
+            _demo_last_visitor["token"] = visitor
     try:
         return await runtime.chat(request.message)
     except HTTPException as exc:
@@ -3177,3 +3214,10 @@ async def get_telemetry() -> dict[str, Any]:
             "url": f"/screenshots/{path.name}",
         }
     return {"calls": calls, "measurements": measurements, "latest_screenshot": latest_screenshot}
+
+
+# Serve the built portal from this process when asked (public demo, or
+# BENCH_SERVE_FRONTEND=1). Added last, so every API route wins over it.
+if (PUBLIC_DEMO or os.environ.get("BENCH_SERVE_FRONTEND", "").lower() in {"1", "true", "yes"}) \
+        and (FRONTEND_DIST / "index.html").exists():
+    app.mount("/", StaticFiles(directory=FRONTEND_DIST, html=True), name="portal")

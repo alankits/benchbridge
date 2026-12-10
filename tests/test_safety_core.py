@@ -161,3 +161,18 @@ def test_watchdog_falls_back_to_the_raw_socket_when_the_link_is_busy():
     devices = [{"device_id": "psu", "type": "psu", "visa_resource": "TCPIP::PSU::INSTR", "enabled": True}]
     assert visa_all_off(devices, open_resource) == []
     assert ("TCPIP::PSU::5025::SOCKET", ":OUTP OFF") in log
+
+
+def test_psu_ocp_follows_the_bench_default(tmp_path):
+    """limits.yaml ocp_enabled_default (false: the E36103B trips OCP at switch-on); an explicit request wins."""
+    from server.mcp_server import create_server
+    service = create_server(backend="sim", db_path=str(tmp_path / "ocp.db"))
+    try:
+        assert service.psu_state("psu")["ocp_enabled"] is False          # startup applied the default
+        assert service.psu_configure("psu", 3.0, 0.02)["status"] == "ok"
+        assert service.psu_state("psu")["ocp_enabled"] is False
+        assert service.psu_configure("psu", 3.0, 0.02, ocp_enabled=True)["status"] == "ok"
+        assert service.psu_state("psu")["ocp_enabled"] is True
+        assert service.psu_state("psu")["ovp_enabled"] is True and service.psu_state("psu")["ovp_level_v"] == 5.5
+    finally:
+        service.close()

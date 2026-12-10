@@ -526,7 +526,7 @@ def test_opencode_psu_tool_forwards_source_and_updates_device_audit(monkeypatch,
     assert captured["request"].get_header("X-benchbridge-source") == "opencode"
     assert json.loads(captured["request"].data) == {
         "voltage_v": 5.0, "current_limit_a": 0.05,
-        "ovp_enabled": True, "ovp_level_v": 5.5, "ocp_enabled": True,
+        "ovp_enabled": True, "ovp_level_v": 5.5, "ocp_enabled": None,  # the bench default from limits.yaml
     }
     proxy._tool_manager.get_tool("fgen_configure").fn(
         device_id="fgen", function="SIN", freq_hz=1000, vpp=1, offset_v=0, load="INF",

@@ -50,6 +50,12 @@ devices:
     max_current_limit_a: 0.06
     min_ovp_v: 0.1
     max_ovp_v: 5.5
+    # Over-current protection switches the output off when it reaches the
+    # current limit. On this E36103B it trips at switch-on even with no load
+    # (tested 10 Dec 2026), so it is off by default. The current limit above
+    # (constant-current mode) and OVP stay on and are the protection the
+    # project plan's safety table relies on. Set true to switch OCP back on.
+    ocp_enabled_default: false
   dmm:
     allowed_functions: [DCV, RES]
     max_voltage_v: 100.0

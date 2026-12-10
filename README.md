@@ -88,7 +88,7 @@ Safety is enforced by the server, not by the prompt. A request outside the limit
 
 | Instrument | Limits |
 | --- | --- |
-| PSU | 0–5 V, 0–60 mA current limit, OVP 0.1–5.5 V (default 5.5 V). Settings found above these at start are lowered, output off. |
+| PSU | 0–5 V, 0–60 mA current limit, OVP 0.1–5.5 V (default 5.5 V). OCP off by default (`ocp_enabled_default` in `limits.yaml`): this E36103B trips OCP at switch-on even with no load, so the current limit (constant-current mode) and OVP are the protection. Settings found above these at start are lowered, output off. |
 | FGEN | SIN, SQU, RAMP, PULS, NOIS, DC; 1 Hz–1 MHz; 0.02–2 Vpp; offset 0 V only; load 50 Ω or High-Z |
 | Scope Gen Out | SIN, SQU, RAMP, DC; 1 Hz–1 MHz; 0.02–2 Vpp; offset 0 V only |
 | Scope | Channels 1–4; V/div from 500 µV × probe to 10 V (probe-aware); timebase 5 ns–50 s/div; offset and trigger ±40 V |
@@ -249,6 +249,7 @@ web/        FastAPI app (api.py), React portal (frontend/), start.sh
 | --- | --- |
 | A source output will not turn on: "DMM is configured for resistance" | Interlock. Click **Switch DMM to DCV**, then retry. |
 | PSU output will not turn on: "overvoltage protection must be enabled" | Click **Turn OVP on** (or enable OVP and Apply Protection). |
+| PSU output switches off again at once: "over-current protection tripped and is latched" | OCP was switched on. Click **CLEAR ERROR / TRIP**, switch OCP off in Protection (it trips on this supply's own switch-on surge), and try again. The current limit still applies. |
 | DMM will not enter resistance mode | A source output is on. Click **Turn all source outputs off**. |
 | Scope refuses a small V/div value | The minimum is 500 µV/div × probe attenuation (5 mV/div with a 10× probe). Set the probe to 1× or choose a larger scale. |
 | DMM shows **OVERLOAD** | The input exceeds the selected range. Use a larger range or Auto. |
