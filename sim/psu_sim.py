@@ -18,7 +18,7 @@ class SimPowerSupplyDriver:
         self.output_enabled = False
         self.ovp_enabled = True
         self.ovp_level_v = 5.5
-        self.ocp_enabled = True
+        self.ocp_enabled = False   # as the real bench after startup (limits.yaml ocp_enabled_default)
         self.error_active = False
         self.tripped: list[str] = []        # latched protections: "over-voltage", "over-current"
         BENCH.psu = self

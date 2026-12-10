@@ -942,3 +942,22 @@ def test_scope_only_filter_prompt_still_offers_the_frequency_sweep():
     names = lambda message: {t["function"]["name"] for t in api._tools_for_chat_prompt(tools, message)}
     assert "run_freq_sweep" in names("Find the type and cutoff frequency of the filter between scope CH1 and CH2.")
     assert "run_freq_sweep" not in names("Measure the Vpp on scope CH1.")
+
+
+def test_model_cannot_switch_ocp_on_unasked(monkeypatch, tmp_path):
+    """sofie-code-0 sent ocp_enabled=true for 'light the LED': OCP tripped at the 10 mA limit."""
+    result, service = _run_chat(
+        monkeypatch, tmp_path, "Set the PSU to 3 V with a 10 mA current limit and turn the output on.",
+        [[("psu_configure", {"device_id": "psu", "voltage_v": 3.0, "current_limit_a": 0.01, "ocp_enabled": True})],
+         [("psu_output", {"device_id": "psu", "enabled": True})]],
+    )
+    assert service.device_drivers["psu"].ocp_enabled is False
+    assert [c["status"] for c in result["tool_calls"]] == ["ok", "ok"]
+
+
+def test_ocp_follows_the_prompt_when_asked(monkeypatch, tmp_path):
+    _result, service = _run_chat(
+        monkeypatch, tmp_path, "Set the PSU to 3 V, 10 mA limit, with over-current protection on.",
+        [[("psu_configure", {"device_id": "psu", "voltage_v": 3.0, "current_limit_a": 0.01, "ocp_enabled": True})]],
+    )
+    assert service.device_drivers["psu"].ocp_enabled is True

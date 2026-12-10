@@ -1996,11 +1996,11 @@ class Runtime:
                             if inferred is not None:
                                 args["enabled"] = inferred
                         if name in {"psu_configure", "psu_protection"} and not user_mentions_protection:
-                            # Never let a model disable OVP/OCP unless the user asked
-                            # about protection settings in this prompt.
-                            for flag in ("ovp_enabled", "ocp_enabled"):
-                                if args.get(flag) is False:
-                                    args[flag] = True
+                            # Never let a model disable OVP unless the user asked about
+                            # protection settings. OCP follows the bench default
+                            # (_drop_unrequested_psu_fields): on, it trips an LED in CC.
+                            if args.get("ovp_enabled") is False:
+                                args["ovp_enabled"] = True
                         if (name == "scope_wgen" and args.get("enabled") is True
                                 and not _user_requests_scope_wgen_enabled(user_message)):
                             # A "Set Gen Out" request configures the built-in
@@ -2341,6 +2341,12 @@ class Runtime:
         instrument's last known state) only when the PSU clauses of the prompt
         give no value and no word for it.
         """
+        # OCP on trips the output as soon as a part reaches the limit (an LED in
+        # CC): the model may change it only when the prompt asks about OCP.
+        if not re.search(r"\bocp\b|over[\s-]*current", message, re.IGNORECASE):
+            # Set it, not drop it: the cached state can still say OCP on.
+            psu_limits = (self.safety_limits.get("devices") or {}).get("psu") or {}
+            args["ocp_enabled"] = bool(psu_limits.get("ocp_enabled_default", True))
         text = " ".join(clause for clause, _actionable in _device_clauses(message.lower(), "psu"))
         if not text:
             return  # follow-up turn without the PSU named: leave the model's call alone
