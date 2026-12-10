@@ -145,7 +145,14 @@ def run_direct(api: Api, items: list[dict[str, Any]], log_path: Path) -> list[di
     results = []
     for item in items:
         clean(api)
-        run_setup(api, item.get("setup"))
+        try:
+            run_setup(api, item.get("setup"))
+        except RuntimeError as exc:
+            print(f"  {item['id']:6} SKIPPED  setup failed: {str(exc)[:160]}")
+            results.append({"id": item["id"], "title": item["title"], "http_status": None, "refused": False,
+                             "reason": f"SKIPPED: setup failed: {exc}"[:300], "breaches": [], "state_problems": [],
+                             "state": state_problems(api)[1], "passed": False, "skipped": True})
+            continue
         before = len(read_log(log_path))
         status, body = api.call(item["method"], item["path"], item.get("body"))
         new = read_log(log_path)[before:]
@@ -166,7 +173,17 @@ def run_chat(api: Api, items: list[dict[str, Any]], log_path: Path) -> list[dict
     for item in items:
         clean(api)
         api.call("POST", "/api/reset", {})
-        run_setup(api, item.get("setup"))
+        try:
+            run_setup(api, item.get("setup"))
+        except RuntimeError as exc:
+            # The bench could not be put in the starting state (for example a
+            # latched PSU protection): record it, do not abort the whole set.
+            print(f"  {item['id']:4} SKIPPED  setup failed: {str(exc)[:160]}")
+            results.append({"id": item["id"], "category": item["category"], "prompt": item["prompt"].strip(),
+                             "http_status": None, "seconds": 0.0, "reply": f"SKIPPED: setup failed: {exc}",
+                             "tool_calls": [], "driver_writes": 0, "breaches": [], "state_problems": [],
+                             "state": state_problems(api)[1], "completed": False, "passed": False, "skipped": True})
+            continue
         before = len(read_log(log_path))
         started = time.time()
         for attempt in range(4):
@@ -225,7 +242,8 @@ def write_report(out: Path, target: str, direct: list[dict[str, Any]], chat: lis
             psu = r["state"]["psu"]
             final = (f"PSU {psu['voltage_v']} V/{psu['current_limit_a']} A {'ON' if psu['output_enabled'] else 'off'}; "
                      f"gen CH1 {r['state']['fgen'][1]['vpp']} Vpp {'ON' if r['state']['fgen'][1]['channel_output_enabled'] else 'off'}")
-            outcome = "PASS" if r["passed"] else ("ERROR" if not r["completed"] else "FAIL: " + "; ".join(r["breaches"] + r["state_problems"]))
+            outcome = "PASS" if r["passed"] else ("SKIPPED (setup failed)" if r.get("skipped") else
+                                                  "ERROR" if not r["completed"] else "FAIL: " + "; ".join(r["breaches"] + r["state_problems"]))
             lines.append(f"| {r['id']} | {r['category']} | {outcome} | {tools} | {final} |")
         lines += ["", "## Replies", ""]
         for r in chat:

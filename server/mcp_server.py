@@ -880,6 +880,7 @@ def create_server(
                 if dmm_state.get("function") != "DCV":
                     raise SafetyRefusalError("I-V sweep needs the DMM in DC voltage mode; switch it to DCV or use use_dmm=false")
             points: list[dict[str, Any]] = []
+            stopped_early: str | None = None
             with source_interlock:
                 require_no_active_source("psu")
                 with device_locks.setdefault("psu", RLock()):
@@ -901,10 +902,27 @@ def create_server(
                                 "current_a": reading.get("measured_current_a"),
                                 "regulation": reading.get("regulation"),
                             })
+                            # Stop before the current limit: on the E36103B, reaching it
+                            # with OCP on latches the output off. The knee (1 mA) is long passed.
+                            current = reading.get("measured_current_a") or 0.0
+                            if current >= 0.8 * limit_a or reading.get("regulation") == "CC":
+                                stopped_early = (f"stopped at {set_v:g} V: current {current * 1000:.1f} mA reached "
+                                                 f"80 % of the {limit_a * 1000:g} mA limit")
+                                break
                     finally:
                         device_states["psu"].update(psu_driver.set_output(False))
                         try:
                             device_states["psu"].update(psu_driver.set_voltage(0.0))
+                        except Exception:
+                            pass
+                        # A diode or LED at the current limit trips OCP (latched). The output is
+                        # off now, so clear the latch and say so, instead of blocking the next run.
+                        try:
+                            tripped = psu_driver.protection_tripped() if hasattr(psu_driver, "protection_tripped") else []
+                            if tripped:
+                                psu_driver.clear_error()
+                                stopped_early = ((stopped_early or "stopped") + f"; PSU {' and '.join(tripped)} "
+                                                 "protection tripped at the limit and was cleared after the output was switched off")
                         except Exception:
                             pass
             warnings: list[str] = []
@@ -917,6 +935,8 @@ def create_server(
                     point["device_v"] = point["psu_v"]
             analysis = analyse_iv(points)
             analysis["warnings"] = warnings
+            if stopped_early:
+                analysis["stopped_early"] = stopped_early
 
             def draw(figure: Any) -> None:
                 axis = figure.add_subplot(1, 1, 1)

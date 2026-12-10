@@ -81,10 +81,30 @@ class PowerSupplyDriver:
         self._assert_no_errors()
         return {"voltage_v": float(self.inst.query(":SOUR:VOLT?"))}
 
+    def protection_tripped(self) -> list[str]:
+        """Which latched protections (OVP, OCP) currently block the output."""
+        tripped = []
+        for name, query in (("over-voltage", ":VOLT:PROT:TRIP?"), ("over-current", ":CURR:PROT:TRIP?")):
+            try:
+                if str(self.inst.query(query)).strip() in {"1", "ON"}:
+                    tripped.append(name)
+            except Exception:
+                pass
+        return tripped
+
     def set_output(self, enabled: bool) -> dict[str, Any]:
         self.inst.write(":OUTP ON" if enabled else ":OUTP OFF")
         state = str(self.inst.query(":OUTP?")).strip().upper() in {"1", "ON"}
-        self._assert_no_errors()
+        errors = self.drain_errors()
+        if errors:
+            tripped = self.protection_tripped() if enabled and any(e.lstrip("+").startswith("729") for e in errors) else []
+            if tripped:
+                # +729 "Not allow to enable output": a protection has latched.
+                raise RuntimeError(
+                    f"PSU {' and '.join(tripped)} protection has tripped and is latched, so the output cannot be "
+                    "switched on. Check the circuit, then clear it with Clear protection in the portal "
+                    "(POST /api/v1/psu/psu/clear-error) and try again.")
+            raise RuntimeError("PSU SCPI error: " + "; ".join(errors))
         if state != bool(enabled):
             raise RuntimeError(f"PSU output state mismatch: requested {enabled}, read {state}")
         return {"output_enabled": state}

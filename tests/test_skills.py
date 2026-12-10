@@ -46,6 +46,7 @@ def test_iv_sweep_finds_the_diode_knee_and_the_current_limit(service):
     analysis = service.run_iv_sweep(stop_v=2.0, step_v=0.05)["analysis"]
     assert analysis["looks_linear"] is False
     assert 0.5 <= analysis["knee_v_at_1mA"] <= 0.75
+    assert "80 %" in analysis["stopped_early"]           # stops at the limit (OCP would latch)
     assert analysis["reached_current_limit"] is True
     BENCH.set_dut("led_red")
     analysis = service.run_iv_sweep(stop_v=3.0, step_v=0.05)["analysis"]
@@ -150,3 +151,18 @@ def test_freq_sweep_without_the_generator_on_ch1_is_not_determined(service, monk
     monkeypatch.setattr(service.scope, "measure", no_input)
     analysis = service.run_freq_sweep(start_hz=100, stop_hz=10000, points_per_decade=2)["analysis"]
     assert analysis["summary"].startswith("not determined") and "not connected to scope CH1" in analysis["warnings"][0]
+
+
+def test_iv_sweep_clears_a_latched_ocp_after_switching_off(service):
+    BENCH.set_dut("led_red")
+    psu = service.device_drivers.get("psu") or None
+    if psu is None:
+        service.psu_state("psu")
+        psu = service.device_drivers["psu"]
+    cleared = []
+    psu.protection_tripped = lambda: [] if cleared else ["over-current"]
+    original_clear = psu.clear_error
+    psu.clear_error = lambda: cleared.append(True) or original_clear()
+    analysis = service.run_iv_sweep(stop_v=3.0, step_v=0.1, current_limit_a=0.02)["analysis"]
+    assert cleared and "was cleared after the output was switched off" in analysis["stopped_early"]
+    assert service.psu_state("psu")["output_enabled"] is False
