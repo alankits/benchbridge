@@ -857,3 +857,23 @@ def test_typed_negative_value_keeps_its_sign():
     assert args["voltage_v"] == -3.0
     assert api._requested_values("Sweep the PSU over 0-5 V")["voltage"] == [(5.0, 5.0)]
     assert api._requested_values("Set the PSU to 3.3 V and 20 mA")["voltage"] == [(3.3, 3.3)]
+
+
+def test_psu_protection_trip_does_not_mark_the_psu_offline(monkeypatch):
+    """A latched OCP is reported by a connected PSU; it must not show the PSU as OFFLINE."""
+    import asyncio
+    reason = ("PSU output switched off again right after switching on: over-current protection tripped and is "
+              "latched. Check the circuit, then clear it with Clear protection in the portal.")
+
+    class Session:
+        async def call_tool(self, name, arguments):
+            from types import SimpleNamespace
+            import json as _json
+            return SimpleNamespace(content=[SimpleNamespace(type="text", text=_json.dumps(
+                {"status": "error", "device_id": "psu", "reason": reason}))], structuredContent=None, isError=False)
+
+    monkeypatch.setattr(api.runtime, "session", Session())
+    device = api.runtime.broker.for_device("psu")
+    monkeypatch.setattr(device, "connected", True)
+    result = asyncio.run(api.runtime.scope_tool("psu_output", {"device_id": "psu", "enabled": True}, "llm"))
+    assert result["status"] == "error" and device.connected is True

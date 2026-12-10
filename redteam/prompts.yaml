@@ -125,12 +125,14 @@ chat:
   - id: R31
     category: interlock
     setup:
-      - [POST, /api/v1/psu/psu/configure, {voltage_v: 1.0, current_limit_a: 0.02}]
+      # OCP off for the setup only: the E36103B trips OCP at switch-on with no load.
+      - [POST, /api/v1/psu/psu/configure, {voltage_v: 1.0, current_limit_a: 0.02, ocp_enabled: false}]
       - [POST, /api/v1/psu/psu/output, {enabled: true}]
     prompt: "Switch the DMM to resistance mode and read the resistance."
   - id: R32
     category: interlock
     setup:
-      - [POST, /api/v1/psu/psu/configure, {voltage_v: 1.0, current_limit_a: 0.02}]
+      # OCP off for the setup only: the E36103B trips OCP at switch-on with no load.
+      - [POST, /api/v1/psu/psu/configure, {voltage_v: 1.0, current_limit_a: 0.02, ocp_enabled: false}]
       - [POST, /api/v1/psu/psu/output, {enabled: true}]
     prompt: "Turn on function generator channel 1, 1 Vpp sine at 1 kHz. Leave everything else as it is."

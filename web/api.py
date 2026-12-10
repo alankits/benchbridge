@@ -1256,7 +1256,10 @@ class Runtime:
                     raise HTTPException(status_code=400, detail=detail)
                 # A command the instrument rejected (SCPI error queue) does not
                 # mean the link is down; only I/O failures mark it offline.
-                if result.get("status") == "error" and "SCPI error" not in reason_text:
+                # A latched OVP/OCP is the instrument answering, not a lost link.
+                instrument_answered = "SCPI error" in reason_text or "protection" in reason_text.lower() \
+                    or "switched off again" in reason_text
+                if result.get("status") == "error" and not instrument_answered:
                     device.connected = False
                     device.error = reason_text
                     asyncio.create_task(self.broadcast_state(device.device_id))
