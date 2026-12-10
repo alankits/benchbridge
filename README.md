@@ -104,7 +104,7 @@ Safety is enforced by the server, not by the prompt. A request outside the limit
 
 - **ALL OFF** (red button in the portal header, `POST /api/v1/bench/all_off`, or the `all_off` tool) turns the PSU, FGEN CH1 and CH2 and the scope Gen Out off and verifies each. In BenchChat, "turn everything off" or "emergency stop" does the same.
 - **Watchdog.** `web/start.sh` also runs `safety/watchdog.py` as its own process. If the API stops answering `/api/health` for 2.5 s (crash or hang), the watchdog connects to the instruments itself and switches every source output off (tested on the bench: about 3 s). It does the same when the bench is stopped. It uses the raw SCPI socket (port 5025) first, because the E36103B accepts only one VXI-11 link and a hung server may still hold it.
-- **Refusal cap.** After 3 safety refusals in one chat turn, the agent stops calling tools and reports.
+- **Refusal cap.** After 3 safety refusals, or 8 refusals of any kind, in one chat turn, the agent stops calling tools and reports. A repeated "configure first" refusal also ends tool use.
 
 **Login.** The API checks the portal password itself and protects every route (REST, live scope image, WebSocket, screenshots) except `/api/health` (the watchdog) and `/api/auth/*`. Accounts are `student` and `admin`; set `BENCH_STUDENT_PASSWORD` and `BENCH_ADMIN_PASSWORD` in `.env` (without them the old portal passwords are used and the API logs a warning). A session lasts `BENCH_SESSION_MINUTES` (default 60) and is kept in an HttpOnly cookie; five wrong passwords lock the account for a minute. When the time limit ends the last session, or the last user logs out, the API switches every source off. The OpenCode MCP proxy signs in with a service token that the API writes to `data/api_token` (owner-only) at startup, or `BENCHBRIDGE_API_TOKEN`. `BENCH_AUTH=off` disables login (the test suite uses it).
 
@@ -113,13 +113,13 @@ Safety is enforced by the server, not by the prompt. A request outside the limit
 - `run_iv_sweep` (`POST /api/v1/skills/iv_sweep`): steps the PSU (default 0 V to the limit in 0.1 V steps, current limit at the bench limit), reads PSU current and DMM voltage, switches the output off, and fits the curve: resistance through zero, fit residual, knee voltage at 1 mA, whether the current limit was reached.
 - `run_freq_sweep` (`POST /api/v1/skills/freq_sweep`): sweeps a sine on generator CH1 (default 10 Hz to 100 kHz, 5 points per decade, 1 Vpp), measures Vpp on scope CH1 (input) and CH2 (output) and the CH2 phase, switches the output off, restores the scope's timebase and V/div, and reports peak, -3 dB points, Q and a filter-type guess.
 
-Both save a plot in `data/plots/` (stored with the call in the audit data), stay inside the limits and interlocks, and say so when the wiring is missing (DMM not across the part, generator not on CH1) instead of reporting a wrong number.
+Both save a plot in `data/plots/` (stored with the call in the audit data), stay inside the limits and interlocks, and say so when the wiring is missing (DMM not across the part, generator not on CH1) instead of reporting a wrong number. The I-V result names the part from its turn-on voltage (below 1.2 V a silicon diode, 1.2–2.4 V a red/yellow/green LED, 2.4–3.6 V a blue/white LED). "No measurable current" also covers a capacitor, which passes no DC current; use the frequency sweep to see it. A 100 kΩ resistor passes too little current at 5 V for the I-V sweep. In chat replies the sweep verdict comes first ("**Sweep result:** …"). For a sweep the user asked for, BenchChat always offers the tool and reminds the model once if it announced the sweep without running it.
 
-**Simulated parts.** With `BENCH_SIM_DUT` set, the simulator wires a part the way the plan wires a slot (generator → CH1 → part → CH2; PSU → part with the DMM across it): `resistor_1k`, `diode_1n4148`, `led_red`, `led_blue`, `zener_2v7_reverse`, `open`, `rc_lowpass`, `rlc_bandpass`, the slot-6 faults `rc_fault_cap_open`, `rc_fault_r16k`, `rc_fault_c200n`, `rc_fault_load100`, or `mystery` (a random two-terminal part; seed with `BENCH_SIM_SEED`). Example: `BENCH_SIM_DUT=mystery ./web/start.sh sim`. Values get 0.5 % noise.
+**Simulated parts.** With `BENCH_SIM_DUT` set, the simulator wires a part the way the plan wires a slot (generator → CH1 → part → CH2; PSU → part with the DMM across it): `resistor_1k`, `diode_1n4148`, `led_red`, `led_blue`, `zener_2v7_reverse`, `open`, `rc_lowpass`, `rlc_bandpass`, the slot-6 faults `rc_fault_cap_open`, `rc_fault_r16k`, `rc_fault_c200n`, `rc_fault_load100`, or `mystery` (a random two-terminal part; seed with `BENCH_SIM_SEED`). Example: `BENCH_SIM_DUT=mystery ./web/start.sh sim`. Values get 0.5 % noise. The chosen part is shared between the API and the instrument process through `data/sim_part.json` (`BENCH_SIM_STATE`) and survives a restart unless `BENCH_SIM_DUT` is given. An admin can choose or reveal the part with the **Sim part** button in the portal header (simulator backend only; students, the agent and the OpenCode service token cannot read it), and every choice is recorded in the `ground_truth` table. With a part on the bench, the simulated PSU trips and latches OVP/OCP like the real E36103B (cleared with **CLEAR ERROR / TRIP**).
 
 **DMM run/stop.** Continuous DMM readings (one per second) run in the backend, so the portal's **RUN / STOP** button and BenchChat ("start/stop running the DMM", tool `dmm_run`) control the same switch. Scope Run/Stop from chat needs the scope named, so a DMM request never stops the scope.
 
-When the portal refuses an action because of an interlock, the message has a one-click remedy next to it: **Switch DMM to DCV**, **Turn OVP on**, or **Turn all source outputs off**. The **Issues & Interlocks** panel shows the active rules and any conflicts.
+When the portal refuses an action because of an interlock, the message has a one-click remedy next to it: **Switch DMM to DCV**, **Turn OVP on**, or **Turn all source outputs off**. The **Issues & Interlocks** page lists every bench rule in plain words (one source at a time, value limits, only requested changes, PSU protection, refusal stop, sweeps switching off, unattended switch-off) and the live problems: offline instruments, conflicting sources, DMM resistance with a source on, out-of-limit settings, OVP off, and a PSU error or protection trip.
 
 **Audit.** Every call — from the portal, the chat agent, or OpenCode — is stored in `data/bench.db` with its arguments, result or refusal reason, duration, device, and source. Measurements and screenshots (with a SHA-256 hash) are stored with the call that produced them. The **Audit Log** drawer in the portal shows the recent calls.
 
@@ -147,8 +147,9 @@ Open **Bench Chat** in the portal and describe what you want. For example:
 How the agent behaves:
 
 - **Only requested changes happen.** A setting is changed only when the prompt names the instrument and asks for the change — with a verb ("set", "turn on") or a target value ("timebase 1 ms", "DMM to DC voltage"). Questions ("What is the timebase?") and unrequested tool calls are blocked and listed in the reply. A short follow-up such as "now change it to 2 ms" applies to the instrument in your previous message.
-- **Your numbers win.** Values typed in the prompt are applied exactly, even if the model mis-scales them (for example `200 mVpp` sent as 200 V). After a safety refusal the agent cannot substitute a different value, and it cannot turn off OVP or OCP unless you ask.
-- **Requested steps get done.** If the model stops early, the bridge carries out the explicit, exactly-specified parts it skipped, through the same safety checks.
+- **Your numbers win.** Values typed in the prompt are applied exactly, even if the model mis-scales them (for example `200 mVpp` sent as 200 V). After a safety refusal the agent cannot substitute a different value. It cannot turn OVP off unless you ask, and OCP stays at the bench default (`ocp_enabled_default`, off) unless the prompt mentions OCP or over-current.
+- **Requested steps get done.** If the model stops early, the bridge carries out the explicit, exactly-specified parts it skipped, through the same safety checks. For example, in "turn off the PSU output and turn on CH1 of the function generator" the PSU is switched off even if the model skips it, and the generator enable that the one-source rule refused is retried once the PSU is off.
+- **Typos are not guessed.** "turn of scope CH2" is refused as not requested; write "turn off".
 - **Replies are grounded.** Each reply ends with the changes applied, the readings taken, and any refusals, each with its `[call_id: N]` from the audit database. The citation check rejects numbers that have no call behind them.
 
 Model choice: a small local model such as `qwen2.5:3b` works because of these safeguards, but its wording can be odd. `qwen3:8b` or a hosted model gives better explanations. Set `LLM_MODEL` in `.env`.
@@ -255,7 +256,9 @@ web/        FastAPI app (api.py), React portal (frontend/), start.sh
 | DMM shows **OVERLOAD** | The input exceeds the selected range. Use a larger range or Auto. |
 | The portal looks out of date after an update | Make sure only one BenchBridge is running, restart it, and hard-refresh the browser (Ctrl+Shift+R). |
 | Chat returns "chat_failed" | The model endpoint did not answer (for example Ollama restarting). Dropped connections are retried; check that Ollama is running. |
-| An instrument shows OFFLINE | Check its LAN cable and address (`ping 192.168.50.2x`), then restart BenchBridge. |
+| An instrument shows OFFLINE | Check its LAN cable and address (`ping 192.168.50.2x`), then restart BenchBridge. If the PC has two wired ports with the bench address 192.168.50.10, the route with the lower metric must be the port the instrument switch is on (`ip route | grep 192.168.50`); for example `nmcli connection modify "<profile>" ipv4.route-metric 50`. |
+| Chat: "Could not reach the model provider" | The model server is not reachable. `llm.karunya.edu` is on the campus network only: connect the campus LAN or Wi-Fi (a phone hotspot cannot reach it) and send the message again. |
+| Chat: "Control was blocked because this prompt did not explicitly request this instrument change" | The prompt did not clearly ask for that change (or had a typo such as "turn of"). Name the instrument and the change and ask again. |
 
 ## Status and roadmap
 
@@ -268,12 +271,12 @@ Done:
 - Simulator backend with the same interface, and simulated parts (resistor, diode, LEDs, Zener, RC, RLC, fault board)
 - Server-side login with a session time limit and automatic all-off
 - Red-team task set with an independent check at the driver boundary
-- Audit database with call citations in agent reports
+- Audit database with call citations in agent reports, and a `ground_truth` table for the simulated part
 
 Planned (from the Agentic Electronics Bench project plan):
 
 - Relay switch matrix and test fixture (`drivers/matrix.py`, relay firmware) with slot selection, slot limit profiles and relay interlocks (needs the relay and fixture hardware)
-- `states` and `ground_truth` tables, public simulator deployment
+- `states` table, public simulator deployment (a Dockerfile is prepared; it needs a public model endpoint)
 
 ## License
 

@@ -155,3 +155,17 @@ def test_expiry_switches_off_only_when_nobody_is_left(monkeypatch):
     auth.pop_expired()
     asyncio.run(api._switch_off_when_unattended("test"))
     assert calls == ["all_off"]
+
+
+def test_safety_guide_lists_rules_and_reports_a_psu_trip(monkeypatch):
+    import asyncio
+    import web.api as api
+    snapshot = [{"device_id": "psu", "enabled": True, "connected": True,
+                 "state": {"output_enabled": False, "error_active": True, "error": "protection tripped: over-current"}}]
+    monkeypatch.setattr(api.runtime, "session", None)
+    monkeypatch.setattr(api.runtime.broker, "snapshot_devices", lambda: snapshot)
+    guide = asyncio.run(api.get_safety_guide())
+    ids = {rule["id"] for rule in guide["rules"]}
+    assert {"value-limits", "explicit-request", "psu-protection", "ai-refusal-stop", "session-off"} <= ids
+    assert any(issue["id"] == "psu-error" for issue in guide["issues"])
+    assert "off by default" in next(r for r in guide["rules"] if r["id"] == "psu-protection")["description"]

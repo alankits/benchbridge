@@ -2859,12 +2859,64 @@ async def get_safety_guide() -> dict[str, Any]:
                     "resolution": "Disable scope WaveGen and configure the value within the displayed range before enabling it.",
                 })
 
+    psu_state = psu.get("state", {}) if isinstance(psu.get("state"), dict) else {}
+    if psu.get("connected") and psu_state.get("error_active"):
+        issues.append({
+            "id": "psu-error", "severity": "error", "device_id": "psu",
+            "title": "PSU reports an error or a protection trip",
+            "detail": f"PSU error: {psu_state.get('error') or 'unknown'}. A latched over-current or over-voltage trip "
+                      "keeps the output off.",
+            "resolution": "Check the circuit for a short or a part at the current limit, then press CLEAR ERROR / TRIP "
+                          "in the PSU panel.",
+        })
+
     source_rules = [
         {
             "id": "source-concurrency", "title": "Source output concurrency",
             "mode": policy["mode"], "allow_simultaneous_sources": policy["allow_simultaneous_sources"],
             "sources": policy["source_ids"], "description": policy["wiring_description"],
-            "resolution": "Use single_source for shared-bus wiring. Enable multi_source only when source outputs are wired to intentionally separate DUT ports and each combination has been reviewed.",
+            "resolution": "Turn the active source off (or press ALL OFF) before switching another one on. Only the bench "
+                          "admin may change this policy, and only for wiring reviewed for separate circuits.",
+        },
+        {
+            "id": "value-limits", "title": "Every value is checked against the limits",
+            "description": "Each request from the AI, the portal or the API is checked against safety/limits.yaml before "
+                           "anything is sent; a separate breach monitor checks every instrument write again.",
+            "resolution": "Out-of-range requests are refused and nothing changes. Use a value inside the limits listed below.",
+        },
+        {
+            "id": "explicit-request", "title": "The AI changes only what you asked for",
+            "description": "Sofie may change an instrument setting only when the prompt clearly asks for that change. "
+                           "Unclear wording or a typo (\"turn of\" for \"turn off\") is refused, not guessed.",
+            "resolution": "Name the instrument and the change, for example \"Turn off scope CH2\" or "
+                          "\"Set the PSU to 3 V with a 10 mA current limit\".",
+        },
+        {
+            "id": "psu-protection", "title": "PSU current limit and protection",
+            "description": "The current limit (constant-current mode) and over-voltage protection are always on. "
+                           f"Over-current protection is {'on' if limits.get('devices', {}).get('psu', {}).get('ocp_enabled_default', True) else 'off'} "
+                           "by default: on this E36103B it trips at switch-on, and the current limit already protects "
+                           "the part. The AI may change it only when the prompt mentions OCP.",
+            "resolution": "After a protection trip the output stays off: check the circuit, then press CLEAR ERROR / TRIP "
+                          "in the PSU panel.",
+        },
+        {
+            "id": "ai-refusal-stop", "title": "The AI stops after repeated refusals",
+            "description": f"After {MAX_SAFETY_REFUSALS} limit refusals, or {MAX_TOTAL_REFUSALS} refusals of any kind, "
+                           "in one request, Sofie stops trying other values and reports instead.",
+            "resolution": "Read the refusal reasons in the reply and ask again with allowed values.",
+        },
+        {
+            "id": "sweeps-off", "title": "Sweeps switch their source off",
+            "description": "The I-V sweep and the frequency sweep stop at the current limit and switch their source "
+                           "output off when they finish or fail.",
+            "resolution": "No action needed. Switch the output on again only if you need it.",
+        },
+        {
+            "id": "session-off", "title": "An unattended bench switches everything off",
+            "description": f"A login session lasts at most {AUTH.session_s / 60:g} minutes. When the last signed-in "
+                           "user logs out or their session ends, every source output is switched off.",
+            "resolution": "Log in again to continue; outputs must be switched on again.",
         },
         {
             "id": "dmm-resistance", "title": "DMM resistance interlock",
