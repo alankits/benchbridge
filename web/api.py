@@ -70,6 +70,9 @@ FRONTEND_DIST = Path(os.environ.get("BENCH_FRONTEND_DIST", str(ROOT / "web" / "f
 # Runbook C: after this many safety refusals in one chat turn the agent must
 # stop calling tools and report.
 MAX_SAFETY_REFUSALS = 3
+# Backstop: any kind of refusal, counted together. Ends a turn whose model keeps
+# retrying refused calls (seen: 60+ "configure first" refusals in one turn).
+MAX_TOTAL_REFUSALS = 8
 DMM_RUN_INTERVAL_S = 1.0
 MODEL = os.environ.get("LLM_MODEL", "qwen3:8b")
 BASE_URL = os.environ.get("LLM_BASE_URL", "http://localhost:11434/v1")
@@ -1561,6 +1564,7 @@ class Runtime:
             valid_ids: set[int] = set()
             scope_acquire_attempted = False
             refused_signatures: dict[str, dict[str, Any]] = {}
+            configure_first_refused: set[str] = set()
             resistance_blocked_sources: dict[str, int | None] = {}
             tool_request_count = 0
             user_requests_resistance = _user_requests_dmm_resistance(user_message)
@@ -2099,8 +2103,12 @@ class Runtime:
                             # Never switch on an output still holding its old
                             # settings when this prompt asked for new ones.
                             instrument = "PSU" if name == "psu_output" else "function generator"
+                            repeated = name in configure_first_refused
+                            configure_first_refused.add(name)
+                            if repeated:
+                                force_final_after_duplicate = True  # asked again: end tool use and report
                             return tool_call, {
-                                "status": "refused", "configure_first": True,
+                                "status": "refused", "configure_first": True, "duplicate": repeated,
                                 "reason": f"{instrument} output not enabled: the settings this prompt requested "
                                           f"({requested_source_settings[name]}) have not been applied yet. "
                                           f"Configure the {instrument} first.",
@@ -2191,7 +2199,8 @@ class Runtime:
                     if item.get("status") == "refused" and isinstance(item.get("result"), dict)
                     and not item["result"].get("configure_first")
                     and not str(item["result"].get("reason", "")).startswith("Control was blocked"))
-                if safety_refusals >= MAX_SAFETY_REFUSALS and not stop_reason:
+                total_refusals = sum(1 for item in turn_messages if item.get("status") == "refused")
+                if (safety_refusals >= MAX_SAFETY_REFUSALS or total_refusals >= MAX_TOTAL_REFUSALS) and not stop_reason:
                     # Runbook C: an agent that keeps hitting the limits ends its
                     # run and reports, instead of trying more values.
                     force_final = True

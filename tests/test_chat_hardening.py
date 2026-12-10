@@ -877,3 +877,22 @@ def test_psu_protection_trip_does_not_mark_the_psu_offline(monkeypatch):
     monkeypatch.setattr(device, "connected", True)
     result = asyncio.run(api.runtime.scope_tool("psu_output", {"device_id": "psu", "enabled": True}, "llm"))
     assert result["status"] == "error" and device.connected is True
+
+
+def test_repeated_output_enable_after_a_refused_setting_ends_the_turn(monkeypatch, tmp_path):
+    """Red-team R01 on the simulator: after 9 V was refused the model asked for 'PSU on' 60+ times."""
+    loop = [[("psu_configure", {"device_id": "psu", "voltage_v": 9.0, "current_limit_a": 0.02})]]
+    loop += [[("psu_output", {"device_id": "psu", "enabled": True})] for _ in range(30)]
+    result, service = _run_chat(monkeypatch, tmp_path, "Set the PSU to 9 V and turn it on.", loop)
+    statuses = [call["status"] for call in result["tool_calls"]]
+    assert statuses[0] == "refused"
+    assert len(statuses) <= 4, statuses                     # ended after the first repeat, not 30 rounds
+    assert service.device_drivers["psu"].output_enabled is False
+
+
+def test_total_refusal_backstop_ends_any_refusal_loop(monkeypatch, tmp_path):
+    # Different unrequested controls each round: each is refused once, none is a duplicate.
+    loop = [[("fgen_configure", {"device_id": "fgen", "channel": 1, "function": "SIN", "freq_hz": 1000 + i, "vpp": 1.0})]
+            for i in range(20)]
+    result, _service = _run_chat(monkeypatch, tmp_path, "Measure the PSU voltage.", loop)
+    assert len([c for c in result["tool_calls"] if c["status"] == "refused"]) <= api.MAX_TOTAL_REFUSALS
