@@ -181,3 +181,13 @@ def test_iv_jump_straight_to_the_limit_is_diode_like_not_open():
     points = [{"device_v": 1.5, "current_a": 3e-5, "regulation": "CV"},
               {"device_v": 1.89, "current_a": 0.06, "regulation": "CC"}]
     assert "diode-like" in analyse_iv(points)["summary"]
+
+
+def test_iv_summary_names_diode_led_and_capacitor():
+    def sweep(knee):
+        return [{"device_v": v / 10, "current_a": 0.0 if v / 10 < knee else 0.002 * (v / 10 - knee + 0.5),
+                 "regulation": "CV"} for v in range(0, 50)]
+    assert "silicon diode" in analyse_iv(sweep(0.65))["summary"]
+    assert "LED (likely red" in analyse_iv(sweep(1.9))["summary"]
+    assert "LED (likely blue or white)" in analyse_iv(sweep(2.7))["summary"]
+    assert "capacitor" in analyse_iv([{"device_v": 5.0, "current_a": 0.0, "regulation": "CV"}])["summary"]

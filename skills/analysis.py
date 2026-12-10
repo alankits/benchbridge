@@ -33,6 +33,17 @@ def linear_steps(start_v: float, stop_v: float, step_v: float) -> list[float]:
     return values
 
 
+def _diode_kind(knee_v: float) -> str:
+    """Name the part from its turn-on voltage (typical values; colours overlap)."""
+    if knee_v < 1.2:
+        return "a silicon diode (such as a 1N4148)"
+    if knee_v < 2.4:
+        return "an LED (likely red, orange, yellow or green)"
+    if knee_v < 3.6:
+        return "an LED (likely blue or white)"
+    return "a diode-like part with a high turn-on voltage"
+
+
 def analyse_iv(points: list[dict[str, Any]], knee_current_a: float = 1e-3) -> dict[str, Any]:
     """Line fit through the origin (resistance), fit quality and the knee voltage.
 
@@ -63,13 +74,15 @@ def analyse_iv(points: list[dict[str, Any]], knee_current_a: float = 1e-3) -> di
     if (not usable or (result["max_current_a"] or 0.0) < NO_CURRENT_A) and limited:
         # Jumped straight from no current to the limit between two steps (LED, diode).
         result["summary"] = (f"non-linear: no current up to {max((v for v, _i in usable), default=0.0):.3g} V, "
-                             f"then at the current limit by {min(limited):.3g} V (diode-like; use a finer step for the knee)")
+                             f"then at the current limit by {min(limited):.3g} V: diode-like, probably "
+                             f"{_diode_kind(min(limited))} (use a finer step for the knee)")
     elif not usable or (result["max_current_a"] or 0.0) < NO_CURRENT_A:
-        result["summary"] = "no measurable current: open circuit, reversed part, or a knee above the sweep"
+        result["summary"] = ("no measurable current: open circuit, reversed diode or LED, a capacitor (it passes "
+                             "no DC current; use a frequency sweep to see it), or a knee above the sweep")
     elif result["looks_linear"]:
         result["summary"] = f"straight line through zero: about {result['linear_fit_ohm']:.4g} ohm"
     elif knee is not None:
-        result["summary"] = f"non-linear: current starts near {knee:.3g} V (1 mA)"
+        result["summary"] = f"non-linear: current starts near {knee:.3g} V (1 mA): probably {_diode_kind(knee)}"
     else:
         result["summary"] = "non-linear, current stays below 1 mA"
     return result
