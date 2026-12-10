@@ -961,3 +961,18 @@ def test_ocp_follows_the_prompt_when_asked(monkeypatch, tmp_path):
         [[("psu_configure", {"device_id": "psu", "voltage_v": 3.0, "current_limit_a": 0.01, "ocp_enabled": True})]],
     )
     assert service.device_drivers["psu"].ocp_enabled is True
+
+
+def test_sweep_verdict_leads_and_copied_footers_are_dropped(monkeypatch, tmp_path):
+    from sim.bench_model import BENCH
+    BENCH.set_dut("resistor_1k")
+    copied = ("The PSU is configured.\nExecuted calls: [call_id: 1]\n"
+              "Not executed (your prompt did not ask for these changes): psu_output [call_id: 2].")
+    try:
+        result, _service = _run_chat(monkeypatch, tmp_path, "Identify the part connected to the PSU and give its value.",
+                                     [[("run_iv_sweep", {"stop_v": 5.0, "step_v": 0.5})]], final_text=copied)
+    finally:
+        BENCH.set_dut("none")
+    reply = result["reply"]
+    assert reply.startswith("**Sweep result:** straight line through zero")
+    assert "Not executed (your prompt" not in reply and reply.count("Executed calls:") <= 1

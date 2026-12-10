@@ -2280,7 +2280,15 @@ class Runtime:
             final_reply = normalize_report_citations(final_reply).rstrip()
             # The bridge writes the authoritative change list below; drop any
             # imitation the model produced from earlier replies.
-            final_reply = re.sub(r"(?im)^[ \t]*\**changes applied:.*$\n?", "", final_reply).strip()
+            final_reply = re.sub(r"(?im)^[ \t]*\**(?:changes applied:|executed calls:|not executed \(your prompt|"
+                                 r"not done \(requested|refused \w+:).*$\n?", "", final_reply).strip()
+            for item in turn_messages:
+                result = item.get("result") if isinstance(item.get("result"), dict) else {}
+                verdict = (result.get("analysis") or {}).get("summary") if isinstance(result.get("analysis"), dict) else None
+                if item.get("tool") in {"run_iv_sweep", "run_freq_sweep"} and item.get("status") == "ok" and verdict \
+                        and verdict not in final_reply:
+                    # The model sometimes talks about something else; the measured answer comes first.
+                    final_reply = f"**Sweep result:** {verdict}" + (f"\n\n{final_reply}" if final_reply else "")
             if blocked_controls:
                 blocked_text = "Not executed (your prompt did not ask for these changes): " + ", ".join(
                     f"{tool}" + (f" [call_id: {call_id}]" if call_id is not None else "")
