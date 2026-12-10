@@ -1565,6 +1565,7 @@ class Runtime:
             scope_acquire_attempted = False
             refused_signatures: dict[str, dict[str, Any]] = {}
             configure_first_refused: set[str] = set()
+            skill_nudged = False
             resistance_blocked_sources: dict[str, int | None] = {}
             tool_request_count = 0
             user_requests_resistance = _user_requests_dmm_resistance(user_message)
@@ -1713,13 +1714,26 @@ class Runtime:
                             } for call in self.tool_calls]}
 
                     message = _SyntheticReads()
+                # A sweep the user asked for (same words that authorize it) that the
+                # model announced but never called: remind it once, by name.
+                missing_skill = None
+                if not message.tool_calls and not skill_nudged and not interlock_final and not cap_final:
+                    called = {item.get("tool") for item in turn_messages}
+                    missing_skill = next((tool for tool, words in (("run_freq_sweep", _FREQ_SWEEP_WORDS),
+                                                                   ("run_iv_sweep", _IV_SWEEP_WORDS))
+                                          if words.search(user_message) and tool not in called), None)
                 if (not message.tool_calls and continuation_nudges < 2
-                        and not interlock_final and not cap_final and (promised_more or unhandled)):
+                        and not interlock_final and not cap_final and (promised_more or unhandled or missing_skill)):
                     # Small models often stop part-way through multi-step or
                     # multi-instrument requests. Give up to two more tool rounds.
                     continuation_nudges += 1
                     force_final = False
-                    if unhandled:
+                    if missing_skill:
+                        skill_nudged = True
+                        nudge = (f"The user's request needs {missing_skill}, which has not been called. Call "
+                                 f"{missing_skill} once now (it runs the whole sweep and switches the output off). "
+                                 "If it is refused, report the reason in the final report.")
+                    elif unhandled:
                         names = ", ".join(_DEVICE_NAMES[device] for device in unhandled)
                         nudge = (f"The user's request also covers the {names}, but no tool for it has been called "
                                  "yet. Call the tools for that part now (for example scope_measure for scope "

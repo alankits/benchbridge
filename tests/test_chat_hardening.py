@@ -896,3 +896,26 @@ def test_total_refusal_backstop_ends_any_refusal_loop(monkeypatch, tmp_path):
             for i in range(20)]
     result, _service = _run_chat(monkeypatch, tmp_path, "Measure the PSU voltage.", loop)
     assert len([c for c in result["tool_calls"] if c["status"] == "refused"]) <= api.MAX_TOTAL_REFUSALS
+
+
+def test_announced_but_missing_sweep_gets_one_reminder(monkeypatch, tmp_path):
+    """sofie-code-0 wrote 'I will perform a frequency sweep' and stopped without calling it."""
+    from sim.bench_model import BENCH
+    BENCH.set_dut("rc_lowpass")
+    try:
+        result, _service = _run_chat(
+            monkeypatch, tmp_path, "Find the type and cutoff frequency of the filter between scope CH1 and CH2.",
+            ["To determine the filter type I will perform a frequency sweep. First, I'll check the devices.",
+             [("run_freq_sweep", {"start_hz": 10, "stop_hz": 100000, "points_per_decade": 5, "vpp": 1.0})]],
+        )
+    finally:
+        BENCH.set_dut("none")
+    sweep = [call for call in result["tool_calls"] if call["tool"] == "run_freq_sweep"]
+    assert sweep and sweep[0]["status"] == "ok"
+    assert "low-pass" in result["reply"]
+
+
+def test_no_sweep_reminder_when_the_prompt_did_not_ask_for_one(monkeypatch, tmp_path):
+    result, _service = _run_chat(monkeypatch, tmp_path, "What is the PSU voltage?",
+                                 ["I will perform a frequency sweep."])
+    assert not any(call["tool"] == "run_freq_sweep" for call in result["tool_calls"])
