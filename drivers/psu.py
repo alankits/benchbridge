@@ -1,5 +1,6 @@
 """SCPI adapter for single-output Keysight E36100 series supplies."""
 
+import time
 from typing import Any
 
 import pyvisa
@@ -105,6 +106,19 @@ class PowerSupplyDriver:
                     "switched on. Check the circuit, then clear it with Clear protection in the portal "
                     "(POST /api/v1/psu/psu/clear-error) and try again.")
             raise RuntimeError("PSU SCPI error: " + "; ".join(errors))
+        if enabled and state:
+            # OCP can trip a moment after switching on (turn-on transient or a
+            # load at the limit). Look again so the bench never reports ON for
+            # an output the supply has already switched off.
+            time.sleep(0.3)
+            state = str(self.inst.query(":OUTP?")).strip().upper() in {"1", "ON"}
+            if not state:
+                tripped = self.protection_tripped()
+                raise RuntimeError(
+                    "PSU output switched off again right after switching on"
+                    + (f": {' and '.join(tripped)} protection tripped and is latched" if tripped else "")
+                    + ". Check the circuit, then clear it with Clear protection in the portal "
+                    "(POST /api/v1/psu/psu/clear-error) and try again.")
         if state != bool(enabled):
             raise RuntimeError(f"PSU output state mismatch: requested {enabled}, read {state}")
         return {"output_enabled": state}
