@@ -692,6 +692,14 @@ def _missing_requested_calls(message: str, calls: list[dict[str, Any]],
                 add(tool, args)
         if wgen_enabled and not any(call["args"].get("enabled") is False for call in _ok_calls(calls, "scope_wgen")):
             add("scope_wgen", {"enabled": False})
+    # "Turn off the PSU output" (one source off so another may go on).
+    psu_off_queued = False
+    if re.search(r"\b(?:turn|switch|put)\w*\s+off\s+(?:the\s+)?(?:psu|power\s+supply)\b"
+                 r"|\b(?:turn|switch|put)\w*\s+(?:the\s+)?(?:psu|power\s+supply)(?:'s)?(?:\s+output)?\s+off\b"
+                 r"|\b(?:disable|stop)\s+(?:the\s+)?(?:psu|power\s+supply)\b", text) and not any(
+            call["args"].get("enabled") is False for call in _ok_calls(calls, "psu_output")):
+        add("psu_output", {"device_id": "psu", "enabled": False})
+        psu_off_queued = True
     # PSU and function-generator settings with exact values, before any enable.
     psu_settings = _requested_psu_settings(message)
     if psu_settings and not _ok_calls(calls, "psu_configure"):
@@ -731,10 +739,17 @@ def _missing_requested_calls(message: str, calls: list[dict[str, Any]],
     # Function-generator output ON that was explicitly requested.
     if _user_requests_fgen_output_on(message) and not any(
             call["args"].get("enabled") is True for call in _ok_calls(calls, "fgen_output")):
-        if not any(call.get("tool") == "fgen_output" and call.get("status") == "refused" for call in calls):
+        # Retry an enable refused only because the PSU was on, once the PSU off is queued.
+        if not any(call.get("tool") == "fgen_output" and call.get("status") == "refused"
+                   and not (psu_off_queued and "source output" in str((call.get("result") or {}).get("reason", "")))
+                   for call in calls):
             fgen_text = " ".join(clause for clause, _actionable in _device_clauses(text, "fgen"))
             channel = re.search(r"\b(?:ch|channel)\s*([12])\b", fgen_text)
-            add("fgen_output", {"device_id": "fgen", "enabled": True, "channel": int(channel.group(1)) if channel else 1})
+            enable = {"device_id": "fgen", "enabled": True, "channel": int(channel.group(1)) if channel else 1}
+            if psu_off_queued:
+                missing.append(("fgen_output", enable))   # retry after the PSU off, even if tried before
+            else:
+                add("fgen_output", enable)
     # Readings that were asked for but not taken.
     for tool, args in _requested_reads(message, ["scope", "psu", "dmm"], include_actionable=True):
         if tool == "scope_measure":
@@ -2182,9 +2197,18 @@ class Runtime:
                         if (name == "scope_set_timebase" and isinstance(payload, dict)
                                 and payload.get("status") == "ok"):
                             successful_timebase_calls[signature] = payload
+                        if (isinstance(payload, dict) and payload.get("status") == "ok"
+                                and name in {"psu_output", "fgen_output", "scope_wgen"} and args.get("enabled") is False):
+                            # A source went off: enables refused only because a source was on may be retried.
+                            for key, entry in list(safety_refused.items()):
+                                if entry.get("interlock"):
+                                    refused_signatures.pop(entry.get("signature"), None)
+                                    del safety_refused[key]
                         if isinstance(payload, dict) and payload.get("status") == "refused":
                             refused_signatures[signature] = payload
-                            safety_refused[refusal_key] = {"args": dict(args), "call_id": payload.get("call_id")}
+                            safety_refused[refusal_key] = {"args": dict(args), "call_id": payload.get("call_id"),
+                                                           "signature": signature,
+                                                           "interlock": "source output" in str(payload.get("reason", ""))}
                             reason = str(payload.get("reason", ""))
                             if source_enable and "DMM is configured for resistance" in reason:
                                 resistance_blocked_sources[device_id] = payload.get("call_id")

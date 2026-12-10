@@ -13,11 +13,13 @@ from server.mcp_server import create_server
 import web.api as api
 
 
-def _run_chat(monkeypatch, tmp_path, prompt, batches, final_text="Done.", previous_prompt=""):
+def _run_chat(monkeypatch, tmp_path, prompt, batches, final_text="Done.", previous_prompt="", setup=None):
     """Run one chat turn where the fake model emits `batches` of tool calls, then text."""
     db_path = tmp_path / "chat.db"
     monkeypatch.setattr(api, "DB_PATH", db_path)
     service = create_server(backend="sim", db_path=str(db_path))
+    if setup:
+        setup(service)
 
     class SimSession:
         async def call_tool(self, name, args):
@@ -976,3 +978,19 @@ def test_sweep_verdict_leads_and_copied_footers_are_dropped(monkeypatch, tmp_pat
     reply = result["reply"]
     assert reply.startswith("**Sweep result:** straight line through zero")
     assert "Not executed (your prompt" not in reply and reply.count("Executed calls:") <= 1
+
+
+def test_psu_off_then_fgen_on_is_completed_when_the_model_skips_the_psu(monkeypatch, tmp_path):
+    """Hardware: 'turn off psu output and turn on ch1 of fgen'; the model never sent psu_output off,
+    so fgen_output was refused by the single-source rule and the model blamed the system."""
+    prompt = "turn off psu output and turn on ch1 of fgen"
+    loop = [[("fgen_output", {"device_id": "fgen", "channel": 1, "enabled": True})]]
+
+    def start_with_psu_on(service):
+        service.psu_configure("psu", 1.0, 0.01)
+        service.psu_output("psu", True)
+
+    result, _service = _run_chat(monkeypatch, tmp_path, prompt, loop, setup=start_with_psu_on)
+    done = [(c["tool"], c["args"].get("enabled"), c["status"]) for c in result["tool_calls"]]
+    assert ("psu_output", False, "ok") in done
+    assert done[-1] == ("fgen_output", True, "ok")      # retried after the PSU went off
