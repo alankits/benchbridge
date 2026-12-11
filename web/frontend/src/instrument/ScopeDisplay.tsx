@@ -158,7 +158,7 @@ export default function ScopeDisplay({ state, screenshot, screenshotTime, onExpa
       </button>}
     </div>
     <div className="display-footer">
-      <div className="active-channel-list">{waveform ? <span><i style={{ background: channelColors[waveform.channel - 1] }} />CH{waveform.channel}</span> : activeChannels.length ? activeChannels.map((channel) => <span key={channel}><i style={{ background: channelColors[channel - 1] }} />CH{channel}</span>) : <span>No channels enabled</span>}</div>
+      <div className="active-channel-list">{activeChannels.length ? activeChannels.map((channel) => <span key={channel}><i style={{ background: channelColors[channel - 1] }} />CH{channel}</span>) : <span>No channels enabled</span>}</div>
       <div className="display-readout"><span><Clock3 size={11} /> {mode === 'mirror' ? captureTime : `${(state.timebase_s * 10).toPrecision(3)} s span`}</span><span>{mode === 'plot' ? `${state.acquisition_state} · ${state.acquisition}` : 'Scope display capture'}</span></div>
     </div>
   </section>
