@@ -942,7 +942,12 @@ def _device_clauses(text: str, family: str) -> list[tuple[str, bool]]:
         if not found:
             # "enable channel 1" right after a function-generator clause still
             # means the generator; a bare channel with no context is the scope.
-            found = previous or ({"scope"} if re.search(_SCOPE_CHANNEL_WORD, clause) else set())
+            channel_word = re.search(_SCOPE_CHANNEL_WORD, clause)
+            # Gen Out has no channels: "CH1" after a Gen Out clause is the scope.
+            if previous and not (previous == {"wgen"} and channel_word):
+                found = previous
+            else:
+                found = {"scope"} if channel_word else set()
         previous = found
         if re.search(_ACTION_WORDS, clause):
             actionable = True

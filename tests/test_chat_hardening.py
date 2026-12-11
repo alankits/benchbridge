@@ -994,3 +994,15 @@ def test_psu_off_then_fgen_on_is_completed_when_the_model_skips_the_psu(monkeypa
     done = [(c["tool"], c["args"].get("enabled"), c["status"]) for c in result["tool_calls"]]
     assert ("psu_output", False, "ok") in done
     assert done[-1] == ("fgen_output", True, "ok")      # retried after the PSU went off
+
+
+def test_scope_channels_after_gen_out_clause_are_the_scope():
+    prompt = ("Configure scope Gen Out for a 2000 Hz, 2.0 Vpp sine wave with 0.0 V offset and turn Gen Out ON. "
+              "Keep CH1 and CH2 enabled, set CH1 to 0.5 V/div DC coupling and CH2 to 1.0 V/div DC coupling.")
+    for channel, scale in ((1, 0.5), (2, 1.0)):
+        args = {"channel": channel, "scale_v": scale, "coupling": "DC", "enabled": True}
+        assert api._user_authorized_control("scope_set_channel", args, prompt)
+    assert api._user_authorized_control("scope_wgen", {"enabled": True, "freq_hz": 2000}, prompt)
+    # A generator setting after Gen Out still belongs to Gen Out, not the scope channels.
+    assert not api._user_authorized_control("scope_set_channel", {"channel": 1, "scale_v": 1.0},
+                                            "Turn Gen Out on. 2 kHz sine")
