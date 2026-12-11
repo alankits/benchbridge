@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+.git
+.venv
+**/__pycache__
+**/node_modules
+web/frontend/dist
+data/*.db
+data/api_token
+data/plots
+data/redteam
+data/screenshots
+data/logs
+tests
+*.log
