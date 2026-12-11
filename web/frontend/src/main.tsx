@@ -18,6 +18,19 @@ window.fetch = async (input, init) => {
   return response
 }
 
+function DemoBanner() {
+  const [demo, setDemo] = useState(false)
+  useEffect(() => {
+    void nativeFetch('/api/health').then((r) => r.json()).then((body) => setDemo(body?.public_demo === true)).catch(() => undefined)
+  }, [])
+  if (!demo) return null
+  return (
+    <div className="demo-banner" role="note">
+      Public demo: this is the <b>simulator</b>. No real instruments are connected; a hidden simulated part sits on the PSU for you to identify.
+    </div>
+  )
+}
+
 function Root() {
   const [session, setSession] = useState<Session | null>(loadSession)
   const [notice, setNotice] = useState('')
@@ -46,9 +59,10 @@ function Root() {
     return () => window.clearTimeout(timer)
   }, [session])
 
-  if (session) return <App session={session} onLogout={logout} />
+  if (session) return <><DemoBanner /><App session={session} onLogout={logout} /></>
   return (
     <>
+      <DemoBanner />
       {notice && <div className="session-notice" role="status" onClick={() => setNotice('')}>{notice}</div>}
       <LoginPage onLogin={(next) => { setNotice(''); setSession(next) }} />
     </>

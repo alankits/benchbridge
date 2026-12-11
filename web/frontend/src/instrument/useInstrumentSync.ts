@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { scopeApi, type ScopeCommand, type Waveform } from './scopeApi'
 import { createDefaultScopeState, type ScopeState } from './scopeModel'
+import type { SafetyIssue } from './SafetyIssueDialog'
 
 export type Toast = { id: number; message: string }
 export type DeviceSnapshot = {
@@ -21,6 +22,7 @@ export function useInstrumentSync(pollingEnabled: boolean) {
   const [instrumentOnline, setInstrumentOnline] = useState<boolean | null>(null)
   const [pendingCount, setPendingCount] = useState(0)
   const [toast, setToast] = useState<Toast | null>(null)
+  const [issue, setIssue] = useState<SafetyIssue | null>(null)
   const [waveform, setWaveform] = useState<Waveform | null>(null)
   const [measurements, setMeasurements] = useState<Record<string, number | null>>({})
   const [measurementChannel, setMeasurementChannel] = useState(1)
@@ -68,7 +70,10 @@ export function useInstrumentSync(pollingEnabled: boolean) {
         await reloadState()
       } catch (error) {
         try { await reloadState() } catch { /* Keep the last confirmed snapshot if the API is offline. */ }
-        showError(error instanceof Error ? error.message : 'Instrument command failed')
+        const message = error instanceof Error ? error.message : 'Instrument command failed'
+        // A safety refusal (HTTP 400) opens the pop-up with the command, so it can be corrected and resent.
+        if ((error as { status?: number }).status === 400) setIssue({ id: Date.now(), message, request: command })
+        else showError(message)
       } finally {
         setPendingCount((count) => Math.max(0, count - 1))
       }
@@ -166,5 +171,5 @@ export function useInstrumentSync(pollingEnabled: boolean) {
     return () => { active = false; window.clearTimeout(timer) }
   }, [pollingEnabled, instrumentOnline, pendingCount, refreshNow, state.trigger.source, applyState])
 
-  return { state, setState: applyState, optimistic, instrumentOnline, pending: pendingCount > 0, waveform, measurements, measurementChannel, devices, setDevices, toast, clearToast: () => setToast(null), execute, reloadState, refreshNow, measureChannel, showError }
+  return { state, setState: applyState, optimistic, instrumentOnline, pending: pendingCount > 0, waveform, measurements, measurementChannel, devices, setDevices, toast, clearToast: () => setToast(null), issue, clearIssue: () => setIssue(null), execute, reloadState, refreshNow, measureChannel, showError }
 }

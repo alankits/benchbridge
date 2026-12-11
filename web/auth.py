@@ -35,6 +35,7 @@ DEFAULT_PASSWORDS = {"student": "kids@student", "admin": "kids@admin"}
 MAX_FAILURES = 5
 LOCKOUT_S = 60.0
 # Paths anyone may reach: the watchdog's liveness check and the login itself.
+PROTECTED_PREFIXES = ("/api/", "/ws", "/screenshots", "/docs", "/redoc", "/openapi.json")
 PUBLIC_PATHS = frozenset({"/api/health", "/api/auth/login", "/api/auth/me", "/api/auth/logout"})
 
 
@@ -138,8 +139,8 @@ class Auth:
         return hmac.compare_digest(authorization[7:].strip(), self.service_token)
 
     def allowed(self, path: str, cookie: str | None, authorization: str | None) -> bool:
-        if not self.enabled or path in PUBLIC_PATHS:
-            return True
+        if not self.enabled or path in PUBLIC_PATHS or not path.startswith(PROTECTED_PREFIXES):
+            return True   # the portal's own page files are public: the login page must load
         return self.is_service(authorization) or self.session(cookie) is not None
 
     def pop_expired(self) -> list[Session]:

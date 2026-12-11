@@ -3,6 +3,7 @@ import type { ReactNode } from 'react'
 import { Activity, Power, RefreshCw, Settings2, ShieldAlert, Zap } from 'lucide-react'
 import RotaryKnob from './RotaryKnob'
 import type { DeviceSnapshot } from './useInstrumentSync'
+import SafetyIssueDialog, { interlockRemedy, type FailedRequest, type SafetyIssue } from './SafetyIssueDialog'
 
 type Props = { device: DeviceSnapshot }
 type Payload = Record<string, unknown>
@@ -16,7 +17,10 @@ async function send(path: string, method: 'POST' | 'GET', body?: Payload): Promi
   })
   const result = await response.json().catch(() => ({})) as Payload
   if (!response.ok || result.status === 'refused' || result.status === 'error') {
-    throw new Error(String(result.detail ?? result.reason ?? `Request failed (${response.status})`))
+    const error = new Error(String(result.detail ?? result.reason ?? `Request failed (${response.status})`))
+    // A safety refusal (HTTP 400) carries its request so the pop-up can resend it corrected.
+    const refused = response.status === 400 || result.status === 'refused'
+    throw Object.assign(error, refused ? { request: { path, method, body } as FailedRequest } : {})
   }
   return result
 }
@@ -50,9 +54,10 @@ export default function MultiInstrumentPanel({ device }: Props) {
   const [load, setLoad] = useState('INF')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [issue, setIssue] = useState<SafetyIssue | null>(null)
   const [settingsDirty, setSettingsDirty] = useState(false)
 
-  useEffect(() => { setSettingsDirty(false); setError('') }, [device.device_id])
+  useEffect(() => { setSettingsDirty(false); setError(''); setIssue(null) }, [device.device_id])
 
   const api = `/api/v1/${device.type}/${encodeURIComponent(device.device_id)}`
   // Bench limits for the PSU. Front-panel settings can sit above them (for
@@ -111,39 +116,25 @@ export default function MultiInstrumentPanel({ device }: Props) {
       onSuccess?.(result)
       return result
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Instrument request failed')
+      const message = reason instanceof Error ? reason.message : 'Instrument request failed'
+      const request = (reason as { request?: FailedRequest }).request
+      if (request) setIssue({ id: Date.now(), message, request })
+      else setError(message)
       return null
     } finally { setBusy(false) }
   }
 
-  // One-click remedies for the safety interlocks, offered next to the refusal.
-  const quickFix = (() => {
-    if (device.type === 'psu' && /allowed range from limits\.yaml/i.test(error) && psuOverLimits.length) {
-      return { label: 'Apply in-limit PSU settings', action: async () => {
-        const result = await send(`${api}/configure`, 'POST', {
-          voltage_v: Math.min(voltage, maxVoltage), current_limit_a: Math.min(current, maxCurrent),
-          ovp_enabled: ovpEnabled, ovp_level_v: Math.min(ovpLevel, maxOvp), ocp_enabled: ocpEnabled,
-        })
-        setSettingsDirty(false)
-        return result
-      } }
-    }
-    if (/configured for resistance/i.test(error)) {
-      return { label: 'Switch DMM to DCV', action: () => send('/api/v1/dmm/dmm/configure', 'POST', { function: 'DCV', range_value: 'AUTO' }) }
-    }
-    if (/overvoltage protection must be enabled/i.test(error)) {
-      return { label: 'Turn OVP on', action: async () => {
+  // Turn OVP on needs this panel's OVP level; the other interlock fixes are shared.
+  const remedy = issue && /overvoltage protection must be enabled/i.test(issue.message)
+    ? { label: 'Turn OVP on', action: async () => {
         const result = await send(`${api}/protection`, 'POST', { ovp_enabled: true, ovp_level_v: Math.min(ovpLevel, maxOvp), ocp_enabled: ocpEnabled })
         setOvpEnabled(true)
         return result
       } }
-    }
-    if (/refused while source output/i.test(error)) {
-      return { label: 'Turn all source outputs off', action: async () => send('/api/v1/bench/all_off', 'POST') }
-    }
-    return null
-  })()
-  const applyQuickFix = quickFix ? () => void run(quickFix.action) : undefined
+    : issue && interlockRemedy(issue.message)
+  const issueDialog = issue && <SafetyIssueDialog key={issue.id} issue={issue} remedy={remedy}
+    onSend={(request) => send(request.path, request.method, request.body).then(() => setSettingsDirty(false))}
+    onClose={() => setIssue(null)} />
 
   const editNumber = (setter: (value: number) => void) => (value: number) => {
     setter(value)
@@ -200,7 +191,7 @@ export default function MultiInstrumentPanel({ device }: Props) {
       channel: fgenChannel, function: fgenFunction, freq_hz: frequency, vpp: amplitude,
       offset_v: offset, phase_deg: phase, duty_cycle: duty, load,
     }), () => setSettingsDirty(false))
-    return <InstrumentChassis device={device} error={error} fixLabel={quickFix?.label} onFix={applyQuickFix}>
+    return <InstrumentChassis device={device} error={error} dialog={issueDialog}>
       <div className="instrument-display fgen-display">
         <div className="device-screen-heading"><span>33522B · TRUEFORM</span><span>{`CH${fgenChannel}`} · {fgenFunction}</span><span className={outputOn ? 'screen-on' : 'screen-off'}>OUTPUT {outputOn ? 'ON' : 'OFF'}</span></div>
         <svg className="fgen-waveform" viewBox="0 0 900 260" role="img" aria-label={`${fgenFunction} waveform preview`}>
@@ -253,7 +244,7 @@ export default function MultiInstrumentPanel({ device }: Props) {
     const output = Boolean(device.state.output_enabled)
     const measuredVoltage = Number(device.state.measured_voltage_v ?? 0)
     const measuredCurrent = Number(device.state.measured_current_a ?? 0)
-    return <InstrumentChassis device={device} error={error} fixLabel={quickFix?.label} onFix={applyQuickFix}>
+    return <InstrumentChassis device={device} error={error} dialog={issueDialog}>
       <div className="instrument-display psu-display">
         <div className="device-screen-heading"><span>E36103B · DC POWER</span><span className={output ? 'screen-on' : 'screen-off'}>OUTPUT {output ? 'ON' : 'OFF'}</span><span>{String(device.state.regulation ?? 'CV')}</span></div>
         <div className="psu-screen-measurements"><div><span>VOLTAGE</span><strong>{output ? number(measuredVoltage) : '0.000'}</strong><i>V</i></div><div><span>CURRENT</span><strong>{output ? number(measuredCurrent) : '0.000'}</strong><i>A</i></div><div><span>POWER</span><strong>{output ? number(Number(device.state.power_w ?? measuredVoltage * measuredCurrent)) : '0.000'}</strong><i>W</i></div></div>
@@ -288,7 +279,7 @@ export default function MultiInstrumentPanel({ device }: Props) {
   const modeName = dmmFunction === 'DCV' ? 'DC Voltage' : 'Resistance 2-Wire'
   const dmmUnits = dmmFunction === 'DCV' ? 'V' : 'Ω'
   const maxValue = dmmFunction === 'DCV' ? 100 : 1_000_000
-  return <InstrumentChassis device={device} error={error} fixLabel={quickFix?.label} onFix={applyQuickFix}>
+  return <InstrumentChassis device={device} error={error} dialog={issueDialog}>
     <div className="instrument-display dmm-display">
       <div className="device-screen-heading"><span>34461A · TRUEVOLT · 6½ DIGIT</span><span>{modeName.toUpperCase()}</span><span className={dmmRunning ? 'screen-on' : 'screen-off'}>{triggerMode === 'HOLD' ? 'HOLD' : triggerMode === 'SINGLE' ? 'SINGLE TRIGGER' : dmmRunning ? 'AUTO TRIGGER' : 'STOPPED'}</span></div>
       <div className="dmm-screen-readout"><span>{dmmValue == null ? (dmmOverload ? 'OVERLOAD' : 'No signal') : number(dmmValue)}</span><i>{dmmValue == null ? '' : dmmUnits}</i></div>
@@ -312,11 +303,12 @@ export default function MultiInstrumentPanel({ device }: Props) {
   </InstrumentChassis>
 }
 
-function InstrumentChassis({ device, children, error, fixLabel, onFix }: { device: DeviceSnapshot; children: ReactNode; error: string; fixLabel?: string; onFix?: () => void }) {
+function InstrumentChassis({ device, children, error, dialog }: { device: DeviceSnapshot; children: ReactNode; error: string; dialog?: ReactNode }) {
   return <section className="instrument-chassis panel-shell">
     <div className="instrument-chassis-header"><div><div className="eyebrow">Keysight instrument console · {device.backend}</div><h2><Activity size={17} />{device.model}</h2><code>{device.device_id} · {device.identity ?? 'Identity pending'}</code></div><span className={`aux-status ${device.connected ? 'online' : 'offline'}`}><i />{device.connected ? 'ONLINE' : 'OFFLINE'}</span></div>
     <div className="instrument-chassis-content">{children}</div>
-    {error && <p className="aux-error" role="alert">{error}{fixLabel && onFix && <button type="button" className="quick-fix" onClick={onFix}>{fixLabel}</button>}</p>}
+    {error && <p className="aux-error" role="alert">{error}</p>}
+    {dialog}
     {device.error && <p className="aux-error" role="status">{device.error}</p>}
   </section>
 }

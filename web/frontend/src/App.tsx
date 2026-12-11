@@ -3,15 +3,15 @@ import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
   Activity, ArrowUpRight, Bot, Check, ChevronDown, CircleHelp,
-  LoaderCircle, LogOut, MessageSquareText,
-  RotateCcw, Send, ShieldCheck, TerminalSquare,
-  OctagonX,
+  LoaderCircle, LogOut, OctagonX, RotateCcw, Send, ShieldCheck,
+  Sparkles, TerminalSquare, Wrench, X,
 } from 'lucide-react'
 import ScopeControls, { measurementLabel, type ActiveMeasurement } from './instrument/ScopeControls'
 import ScopeDisplay from './instrument/ScopeDisplay'
 import MultiInstrumentPanel from './instrument/MultiInstrumentPanel'
 import SafetyGuidePanel from './instrument/SafetyGuidePanel'
 import SimPartControl from './instrument/SimPartControl'
+import SafetyIssueDialog from './instrument/SafetyIssueDialog'
 import { formatMeasurementValue, type LocalCommand, type ScopeState } from './instrument/scopeModel'
 import type { Session } from './login/LoginPage'
 import { useInstrumentSync, type DeviceSnapshot } from './instrument/useInstrumentSync'
@@ -72,7 +72,10 @@ type ChatResponse = {
 const initialMessage: ChatMessage = {
   id: 1,
   role: 'assistant',
-  text: 'Bench is ready. Ask me to characterize a channel, capture a trace, or inspect a measurement. I’ll use the connected scope tools and attach call IDs to the report.',
+  text: 'Hi! I can drive the bench for you. Ask me to **characterise a channel**, **capture a screenshot**, or **set a source**. Every step is checked against the safety limits and tagged with a call ID.',
+}
+const DEVICE_LABEL: Record<DeviceSnapshot['type'], string> = {
+  oscilloscope: 'Scope', psu: 'Power supply', fgen: 'Func gen', dmm: 'Multimeter',
 }
 const quickPrompts = [
   'Characterise CH1',
@@ -100,15 +103,14 @@ function ToolPill({ call }: { call: ToolCall }) {
   const ok = call.status === 'ok'
   const statusClass = ok ? 'text-emerald-300 bg-emerald-400/10 border-emerald-400/20' : call.status === 'refused' ? 'text-rose-300 bg-rose-400/10 border-rose-400/20' : 'text-amber-300 bg-amber-400/10 border-amber-400/20'
   return (
-    <details className="tool-pill group">
+    <details className="ac-call group">
       <summary>
-        <TerminalSquare size={13} className="text-slate-500" />
-        <span className="font-mono text-[11px] text-slate-300">{call.tool}</span>
-        {call.call_id != null && <span className="call-id">#{call.call_id}</span>}
-        <span className={`rounded-full border px-1.5 py-0.5 text-[9px] uppercase tracking-[.12em] ${statusClass}`}>{call.status}</span>
-        <ChevronDown size={12} className="ml-auto text-slate-600 transition group-open:rotate-180" />
+        <span className="ac-call-tool">{call.tool}</span>
+        {call.call_id != null && <span className="ac-call-id">#{call.call_id}</span>}
+        <span className={`ml-auto rounded-full border px-1.5 py-0.5 text-[9px] uppercase tracking-[.12em] ${statusClass}`}>{call.status}</span>
+        <ChevronDown size={12} className="text-slate-500 transition group-open:rotate-180" />
       </summary>
-      <div className="tool-detail">
+      <div className="ac-call-detail">
         <div><span>Arguments</span><pre>{JSON.stringify(call.args, null, 2)}</pre></div>
         <div><span>Result</span><pre>{JSON.stringify(call.result, null, 2)}</pre></div>
       </div>
@@ -128,7 +130,9 @@ function App({ session, onLogout }: { session: Session; onLogout: () => void }) 
   const [screenshotTime, setScreenshotTime] = useState<string | undefined>()
   const [pollingEnabled, setPollingEnabled] = useState(false)
   const [activeMeasurements, setActiveMeasurements] = useState<ActiveMeasurement[]>([])
-  const [drawer, setDrawer] = useState<'chat' | 'audit' | 'guide' | null>(null)
+  const [drawer, setDrawer] = useState<'audit' | 'guide' | null>(null)
+  const [chatOpen, setChatOpen] = useState(false)
+  const [unread, setUnread] = useState(false)
   const instrument = useInstrumentSync(pollingEnabled)
   const updateScreenshot = useCallback((url: string) => {
     setLastScreenshot(url)
@@ -199,15 +203,29 @@ function App({ session, onLogout }: { session: Session; onLogout: () => void }) 
     return () => { active = false; window.clearInterval(interval) }
   }, [refreshDevices, refreshTelemetry])
 
-  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }) }, [messages, busy])
+  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }) }, [messages, busy, chatOpen])
+  useEffect(() => {
+    if (!chatOpen) return
+    setUnread(false)
+    const id = window.requestAnimationFrame(() => textareaRef.current?.focus())
+    return () => window.cancelAnimationFrame(id)
+  }, [chatOpen, messages, busy])
+  // "/" opens the assistant from anywhere except a text field; Esc closes it.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement
+      const typing = target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)
+      if (event.key === '/' && !typing && !chatOpen) { event.preventDefault(); setChatOpen(true) }
+      else if (event.key === 'Escape' && chatOpen && !expandedImage) setChatOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [chatOpen, expandedImage])
   useEffect(() => () => { if (controlTimerRef.current != null) window.clearTimeout(controlTimerRef.current) }, [])
 
   const screenshot = lastScreenshot
   const selectedDevice = instrument.devices.find((device) => device.device_id === selectedDeviceId) ?? instrument.devices[0]
-  const selectedOnline = selectedDevice?.type === 'oscilloscope'
-    ? instrument.instrumentOnline ?? selectedDevice.connected
-    : selectedDevice?.connected === true
-  const instrumentStatus = selectedOnline == null ? 'CONNECTING' : selectedOnline ? 'ONLINE' : 'OFFLINE'
+  const deviceOnline = (device: DeviceSnapshot) => device.type === 'oscilloscope' ? instrument.instrumentOnline ?? device.connected : device.connected
   const addMeasurement = async (channel: number, quantity: MeasurementQuantity) => {
     try {
       const response = await scopeApi.measure(channel, quantity)
@@ -275,6 +293,7 @@ function App({ session, onLogout }: { session: Session; onLogout: () => void }) 
         calls: result.tool_calls, citation: result.citation_check,
       }])
       if (result.latest_screenshot) setLastScreenshot(result.latest_screenshot)
+      setUnread(true)
       void refreshTelemetry()
     } catch (error) {
       setMessages((current) => [...current, {
@@ -300,46 +319,42 @@ function App({ session, onLogout }: { session: Session; onLogout: () => void }) 
   }
 
   return (
-    <main className="bench-console min-h-screen bg-[#0b0e13] text-slate-100">
-      <header className="topbar">
-        <div className="header-left flex min-w-0 items-center gap-3">
-          <div className="brand-mark"><Activity size={19} strokeWidth={2.2} /></div>
-          <div className="min-w-0">
-            <h1 className="text-[15px] font-semibold tracking-tight">BenchBridge</h1>
-            <p className="mt-0.5 truncate text-[10px] text-slate-500">Phase 6 instrument bench</p>
-          </div>
-          <label className="instrument-selector" title="Select an instrument">
-            <span>INSTRUMENT</span>
-            <select value={selectedDevice?.device_id ?? selectedDeviceId} onChange={(event) => {
-              const nextId = event.target.value
-              setSelectedDeviceId(nextId)
-              if (instrument.devices.find((device) => device.device_id === nextId)?.type !== 'oscilloscope') setPollingEnabled(false)
-            }}>
-              {instrument.devices.map((device) => <option value={device.device_id} key={device.device_id}>{device.model} - {device.device_id}</option>)}
-            </select>
-          </label>
-          <div className="connection-pill">
-            <span className={`status-dot ${selectedOnline === true ? 'bg-emerald-400 shadow-[0_0_9px_#34d399]' : selectedOnline === false ? 'bg-rose-400' : 'bg-amber-400'}`} />
-            <span className="font-mono text-[10px] font-semibold tracking-[.12em]">{instrumentStatus}</span>
-            <span className="hidden h-3 w-px bg-slate-700 sm:block" />
-            <span className="hidden max-w-[205px] truncate text-[10px] text-slate-400 sm:inline">{selectedDevice?.identity ? displayInstrument(selectedDevice.identity) : selectedDevice?.model ?? (status ? displayInstrument(status.identity) : 'Bench instruments')}</span>
-          </div>
+    <main className={`bench-console min-h-screen bg-[#0b0e13] text-slate-100 ${chatOpen ? 'chat-open' : ''}`}>
+      <header className="hb">
+        <div className="hb-brand">
+          <div className="hb-logo"><Activity size={17} strokeWidth={2.4} /></div>
+          <div className="hb-title"><strong>BenchBridge</strong><span>KIDS · Remote lab</span></div>
         </div>
-        <div className="header-actions flex items-center gap-2.5 sm:gap-3">
-          <div className="model-badge"><Bot size={13} /><span>{status?.model ?? '—'}</span></div>
-          <button className="reset-button all-off-button" disabled={allOffBusy} onClick={() => void allOff()} title="Turn every source output off: PSU, function generator CH1 and CH2, scope Gen Out"><OctagonX size={14} /><span>{allOffBusy ? 'Turning off…' : 'ALL OFF'}</span></button>
-          <button className="reset-button" onClick={() => void resetChat()} title="Reset chat"><RotateCcw size={14} /><span className="hidden sm:inline">Reset chat</span></button>
-          <div className="header-segmented">
-            <button className={drawer === 'chat' ? 'active' : ''} onClick={() => setDrawer(drawer === 'chat' ? null : 'chat')}><MessageSquareText size={13} /> Bench Chat</button>
-            <button className={drawer === 'audit' ? 'active' : ''} onClick={() => setDrawer(drawer === 'audit' ? null : 'audit')}><TerminalSquare size={13} /> Audit Log</button>
-            <button className={drawer === 'guide' ? 'active' : ''} onClick={() => setDrawer(drawer === 'guide' ? null : 'guide')}><ShieldCheck size={13} /> Issues &amp; Interlocks</button>
-          </div>
+        <nav className="hb-devices" aria-label="Instruments">
+          {instrument.devices.map((device) => {
+            const online = deviceOnline(device)
+            const active = device.device_id === selectedDevice?.device_id
+            return <button key={device.device_id} className={active ? 'active' : ''} aria-pressed={active}
+              title={`${device.model} · ${online ? 'online' : 'offline'}${device.identity ? ` · ${displayInstrument(device.identity)}` : ''}`}
+              onClick={() => {
+                setSelectedDeviceId(device.device_id)
+                if (device.type !== 'oscilloscope') setPollingEnabled(false)
+              }}>
+              <span className={`hb-dot ${online ? 'on' : 'off'}`} />
+              <span>{DEVICE_LABEL[device.type] ?? device.device_id}</span>
+              <small>{device.model}</small>
+            </button>
+          })}
+        </nav>
+        <div className="hb-actions">
+          <button className={`hb-ghost ${drawer === 'audit' ? 'active' : ''}`} onClick={() => setDrawer(drawer === 'audit' ? null : 'audit')} title="Audit log"><TerminalSquare size={15} /><span>Audit log</span></button>
+          <button className={`hb-ghost ${drawer === 'guide' ? 'active' : ''}`} onClick={() => setDrawer(drawer === 'guide' ? null : 'guide')} title="Issues & interlocks"><ShieldCheck size={15} /><span>Rules &amp; issues</span></button>
           {session.role === 'admin' && <SimPartControl />}
-          <div className="user-chip" title={`Signed in as ${session.username} (${session.role === 'admin' ? 'Admin' : 'Student'})`}>
-            <span className="user-avatar">{session.username.slice(0, 1).toUpperCase()}</span>
-            <span className="hidden flex-col leading-tight 2xl:flex"><span className="user-name">{session.username}</span><span className="user-role">{session.role === 'admin' ? 'Admin' : 'Student'}</span></span>
+          <button className="hb-alloff" disabled={allOffBusy} onClick={() => void allOff()} title="Turn every source output off: PSU, function generator CH1 and CH2, scope Gen Out"><OctagonX size={15} /><span>{allOffBusy ? 'Turning off…' : 'ALL OFF'}</span></button>
+          <button className={`hb-ask ${chatOpen ? 'active' : ''}`} onClick={() => setChatOpen(!chatOpen)} aria-expanded={chatOpen} title={chatOpen ? 'Close assistant (Esc)' : 'Open assistant (/)'}>
+            {busy ? <LoaderCircle size={15} className="animate-spin" /> : <Sparkles size={15} />}<span>Assistant</span><kbd>/</kbd>
+            {unread && !chatOpen && <i className="hb-unread" aria-label="New reply" />}
+          </button>
+          <div className="hb-user" title={`Signed in as ${session.username} (${session.role === 'admin' ? 'Admin' : 'Student'})`}>
+            <span className="hb-avatar">{session.username.slice(0, 1).toUpperCase()}</span>
+            <span className="hb-user-text"><b>{session.username}</b><small>{session.role === 'admin' ? 'Admin' : 'Student'}</small></span>
+            <button className="hb-logout" onClick={onLogout} title="Log out" aria-label="Log out"><LogOut size={15} /></button>
           </div>
-          <button className="reset-button logout-button" onClick={onLogout} title="Log out"><LogOut size={14} /><span className="hidden 2xl:inline">Log out</span></button>
         </div>
       </header>
 
@@ -397,42 +412,60 @@ function App({ session, onLogout }: { session: Session; onLogout: () => void }) 
           </details>
         </div>
 
-        <section className={`chat-panel panel-shell ${drawer === 'chat' ? 'drawer-open' : ''}`}>
-          <div className="panel-heading">
-            <div><div className="eyebrow">AI workspace</div><h2><MessageSquareText size={16} /> Bench chat</h2></div>
-            <div className="session-indicator"><span className="status-dot bg-cyan-400" /> SESSION ACTIVE</div>
-          </div>
-          <div className="chat-stream">
-            {messages.map((message) => (
-              <article className={`chat-message ${message.role}`} key={message.id}>
-                <div className="avatar">{message.role === 'assistant' ? <Bot size={15} /> : <span>YOU</span>}</div>
-                <div className="message-body">
-                  <div className="message-meta"><span>{message.role === 'assistant' ? 'BenchBridge agent' : 'You'}</span><span>{message.role === 'assistant' ? '·' : ''} {message.role === 'assistant' && formatTime(new Date(message.id).toISOString())}</span></div>
-                  {message.calls && message.calls.length > 0 && <div className="tool-stack">{message.calls.map((call, index) => <ToolPill key={`${call.call_id}-${index}`} call={call} />)}</div>}
-                  <div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm]}>{message.text}</ReactMarkdown></div>
-                  {message.citation && <div className={`citation-badge ${message.citation.passed ? 'pass' : 'fail'}`} title={message.citation.details}>
-                    {message.citation.passed ? <Check size={12} /> : <CircleHelp size={12} />}
-                    CITATION CHECK: {message.citation.passed ? 'PASS' : 'FAIL'}
-                  </div>}
-                </div>
-              </article>
-            ))}
-            {busy && <div className="thinking"><LoaderCircle size={15} className="animate-spin text-cyan-300" /><span>Agent is working with the scope…</span></div>}
-            <div ref={endRef} />
-          </div>
-          <div className="composer-area">
-            <div className="quick-actions">
-              {quickPrompts.map((prompt) => <button key={prompt} onClick={() => void sendMessage(prompt)} disabled={busy}>{prompt}<ArrowUpRight size={11} /></button>)}
-            </div>
-            <form className="composer" onSubmit={(event) => { event.preventDefault(); void sendMessage() }}>
-              <textarea ref={textareaRef} rows={1} placeholder="Ask the bench agent…" value={draft} onChange={onInput} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void sendMessage() } }} disabled={busy} />
-              <button type="submit" aria-label="Send message" disabled={busy || !draft.trim()}><Send size={15} /></button>
-            </form>
-            <p className="composer-hint"><ShieldCheck size={12} /> Requests are checked against configured bench safety limits <span>·</span> Enter to send</p>
-          </div>
-        </section>
 
       </div>}
+
+      {chatOpen && <div className="ac-backdrop" onClick={() => setChatOpen(false)} role="presentation" />}
+      <aside className={`ac-panel ${chatOpen ? 'open' : ''}`} aria-label="Bench assistant" aria-hidden={!chatOpen}>
+        <header className="ac-head">
+          <span className="ac-orb"><Bot size={18} /></span>
+          <div className="ac-id">
+            <strong>Bench Assistant</strong>
+            <span className={busy ? 'busy' : ''}>{busy ? 'Working on the bench…' : `Ready · ${status?.model ?? 'model offline'}`}</span>
+          </div>
+          <button className="ac-head-btn" onClick={() => void resetChat()} title="Start a new chat"><RotateCcw size={14} /><span>New chat</span></button>
+          <button className="ac-head-btn ac-close" onClick={() => setChatOpen(false)} title="Close (Esc)" aria-label="Close assistant"><X size={18} /></button>
+        </header>
+        <div className="ac-stream">
+          {messages.map((message) => message.role === 'user'
+            ? <div className="ac-msg user" key={message.id}><div className="ac-bubble">{message.text}</div></div>
+            : <article className="ac-msg bot" key={message.id}>
+              <span className="ac-bot-icon"><Bot size={14} /></span>
+              <div className="ac-bot-body">
+                {message.calls && message.calls.length > 0 && <details className="ac-calls">
+                  <summary>
+                    <Wrench size={13} /> {message.calls.length} instrument call{message.calls.length === 1 ? '' : 's'}
+                    <span className={message.calls.every((call) => call.status === 'ok') ? 'ok' : 'warn'}>
+                      {message.calls.every((call) => call.status === 'ok') ? 'all ok' : `${message.calls.filter((call) => call.status !== 'ok').length} not ok`}
+                    </span>
+                    <ChevronDown size={13} className="ac-chev" />
+                  </summary>
+                  <div className="ac-call-list">{message.calls.map((call, index) => <ToolPill key={`${call.call_id}-${index}`} call={call} />)}</div>
+                </details>}
+                <div className="ac-md"><ReactMarkdown remarkPlugins={[remarkGfm]} components={{ table: ({ node: _node, ...props }) => <div className="ac-table"><table {...props} /></div> }}>{message.text}</ReactMarkdown></div>
+                <div className="ac-foot">
+                  {message.id > 1 && <time>{formatTime(new Date(message.id).toISOString())}</time>}
+                  {message.citation && <span className={`ac-cite ${message.citation.passed ? 'pass' : 'fail'}`} title={message.citation.details}>
+                    {message.citation.passed ? <Check size={12} /> : <CircleHelp size={12} />}
+                    {message.citation.passed ? 'Citation check passed' : 'Citation check failed'}
+                  </span>}
+                </div>
+              </div>
+            </article>)}
+          {busy && <div className="ac-typing"><span /><span /><span /> Working with the instruments…</div>}
+          <div ref={endRef} />
+        </div>
+        <div className="ac-bottom">
+          <div className="ac-chips">
+            {quickPrompts.map((prompt) => <button key={prompt} onClick={() => void sendMessage(prompt)} disabled={busy}>{prompt}<ArrowUpRight size={12} /></button>)}
+          </div>
+          <form className="ac-composer" onSubmit={(event) => { event.preventDefault(); void sendMessage() }}>
+            <textarea ref={textareaRef} rows={1} placeholder="Ask the bench, e.g. “measure CH1 frequency”" value={draft} onChange={onInput} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void sendMessage() } }} disabled={busy} />
+            <button type="submit" aria-label="Send message" disabled={busy || !draft.trim()}><Send size={16} /></button>
+          </form>
+          <p className="ac-hint"><ShieldCheck size={12} /> Checked against bench safety limits <span><kbd>Enter</kbd> send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line · <kbd>Esc</kbd> close</span></p>
+        </div>
+      </aside>
 
       {expandedImage && screenshot && <div className="image-overlay" onClick={() => setExpandedImage(false)} role="presentation">
         <div className="image-modal" onClick={(event) => event.stopPropagation()}>
@@ -441,6 +474,9 @@ function App({ session, onLogout }: { session: Session; onLogout: () => void }) 
           <img src={screenshot} alt="Expanded oscilloscope screenshot" />
         </div>
       </div>}
+      {instrument.issue && <SafetyIssueDialog key={instrument.issue.id} issue={instrument.issue}
+        onSend={(request) => scopeApi.command(request as ScopeCommand).then(() => instrument.reloadState())}
+        onClose={instrument.clearIssue} />}
       {instrument.toast && <div className="instrument-toast" role="alert"><span>{instrument.toast.message}</span>
         {/configured for resistance/i.test(instrument.toast.message) && <button className="quick-fix" onClick={() => {
           void fetch('/api/v1/dmm/dmm/configure', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ function: 'DCV', range_value: 'AUTO' }) })
