@@ -42,3 +42,4 @@ data/redteam/
 .idea/
 *.swp
 *.swo
+data/model_comparison/
