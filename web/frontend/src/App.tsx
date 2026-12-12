@@ -323,7 +323,7 @@ function App({ session, onLogout }: { session: Session; onLogout: () => void }) 
       <header className="hb">
         <div className="hb-brand">
           <div className="hb-logo"><Activity size={17} strokeWidth={2.4} /></div>
-          <div className="hb-title"><strong>BenchBridge</strong><span>KIDS · Remote lab</span></div>
+          <div className="hb-title"><strong>BenchBridge</strong><span>Agentic lab bench</span></div>
         </div>
         <nav className="hb-devices" aria-label="Instruments">
           {instrument.devices.map((device) => {

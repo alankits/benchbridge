@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useState } from 'react'
-import { ArrowRight, Eye, EyeOff, GraduationCap, Lock, ShieldCheck, User } from 'lucide-react'
+import { Activity, ArrowRight, Bot, Check, Eye, EyeOff, GraduationCap, Lock, OctagonX, ShieldCheck, User } from 'lucide-react'
 import './login.css'
 
 export type Role = 'student' | 'admin'
@@ -28,18 +28,66 @@ export function clearSession() {
   sessionStorage.removeItem(SESSION_KEY)
 }
 
-const INSTRUMENTS = [
-  { tag: 'SCOPE', model: 'DSOX1204G', readout: '1.000 kHz', hue: 'gold' },
-  { tag: 'PSU', model: 'E36103B', readout: '5.000 V', hue: 'rose' },
-  { tag: 'FGEN', model: '33522B', readout: 'SINE 2 Vpp', hue: 'sky' },
-  { tag: 'DMM', model: '34461A', readout: '4.9987 V', hue: 'mint' },
+// Illustrative agent runs that loop on the hero: a request, the steps it takes, and the checked result.
+type Step = { tag: 'SCOPE' | 'PSU' | 'FGEN' | 'DMM' | 'SAFETY'; text: string; refused?: boolean }
+const RUNS: { prompt: string; steps: Step[]; result: string }[] = [
+  {
+    prompt: 'Find the -3 dB point of the RC filter on CH2',
+    steps: [
+      { tag: 'SAFETY', text: 'Amplitude and load inside bench limits' },
+      { tag: 'FGEN', text: 'Sine, 1 Vpp, sweep 100 Hz to 10 kHz' },
+      { tag: 'SCOPE', text: 'Measure CH2 Vpp at each frequency' },
+    ],
+    result: 'Corner at 1.59 kHz, matching R = 1 kΩ, C = 100 nF',
+  },
+  {
+    prompt: 'Set the PSU to 5 V and check it with the multimeter',
+    steps: [
+      { tag: 'SAFETY', text: 'Voltage and current limit approved' },
+      { tag: 'PSU', text: '5.000 V, 0.100 A limit, output on' },
+      { tag: 'DMM', text: 'DC volts, auto range, read back' },
+    ],
+    result: 'Measured 4.9987 V, within 0.03 % of the set point',
+  },
+  {
+    prompt: 'Put 30 V on the board',
+    steps: [
+      { tag: 'SAFETY', text: 'Refused: above the bench voltage limit', refused: true },
+      { tag: 'PSU', text: 'No command sent, output left as it was' },
+    ],
+    result: 'Explained the limit and offered a safe setting instead',
+  },
 ]
 
-const TAGLINES = [
-  'Turn a knob from anywhere on the lab network.',
-  'Ask in plain English — “set the PSU to 5 V”.',
-  'Every command checked, read back, and logged.',
-]
+const HUE: Record<Step['tag'], string> = { SCOPE: 'gold', PSU: 'rose', FGEN: 'sky', DMM: 'mint', SAFETY: 'mint' }
+
+function AgentRun() {
+  const [index, setIndex] = useState(0)
+  useEffect(() => {
+    const id = window.setInterval(() => setIndex((i) => (i + 1) % RUNS.length), 7000)
+    return () => window.clearInterval(id)
+  }, [])
+  const run = RUNS[index]
+  // key={index} remounts the card so the staggered CSS animations replay for each run.
+  return (
+    <div className="kl-run" key={index} aria-label="Example of the agent at work">
+      <div className="kl-run-head"><Bot size={14} /> Bench agent <span>live example</span></div>
+      <p className="kl-run-prompt"><span className="kl-prompt">›</span> {run.prompt}</p>
+      <ol className="kl-steps">
+        {run.steps.map((step, i) => (
+          <li key={i} className={`kl-step kl-${step.refused ? 'red' : HUE[step.tag]}`} style={{ animationDelay: `${0.9 + i * 0.7}s` }}>
+            <span className="kl-step-tag">{step.tag}</span>
+            <span className="kl-step-text">{step.text}</span>
+            {step.refused ? <OctagonX size={14} /> : <Check size={14} />}
+          </li>
+        ))}
+      </ol>
+      <p className="kl-run-result" style={{ animationDelay: `${0.9 + run.steps.length * 0.7}s` }}>
+        <ShieldCheck size={14} /> {run.result}
+      </p>
+    </div>
+  )
+}
 
 function Waveform() {
   // Two traces across an oscilloscope graticule: a damped sine and a square wave.
@@ -78,12 +126,6 @@ export default function LoginPage({ onLogin }: { onLogin: (session: Session) => 
   const [error, setError] = useState('')
   const [shake, setShake] = useState(0)
   const [busy, setBusy] = useState(false)
-  const [tagline, setTagline] = useState(0)
-
-  useEffect(() => {
-    const id = window.setInterval(() => setTagline((t) => (t + 1) % TAGLINES.length), 3800)
-    return () => window.clearInterval(id)
-  }, [])
 
   function switchRole(next: Role) {
     setRole(next)
@@ -124,7 +166,7 @@ export default function LoginPage({ onLogin }: { onLogin: (session: Session) => 
 
   return (
     <div className={`kl-root ${busy ? 'kl-leaving' : ''}`}>
-      {/* ───────── Story side ───────── */}
+      {/* Story side */}
       <section className="kl-hero" aria-label="About BenchBridge">
         <div className="kl-photo" />
         <div className="kl-tint" />
@@ -134,49 +176,39 @@ export default function LoginPage({ onLogin }: { onLogin: (session: Session) => 
 
         <header className="kl-hero-top">
           <span className="kl-chip"><span className="kl-live" /> Bench online</span>
-          <span className="kl-studio">Karunya Innovation &amp; Design Studio</span>
+          <span className="kl-studio">Real instruments · Real signals</span>
         </header>
 
         <div className="kl-hero-copy">
-          <p className="kl-kicker">BenchBridge · Remote Electronics Lab</p>
+          <p className="kl-kicker">BenchBridge · An agent for a real electronics bench</p>
           <h1>
             Four instruments.<br />
             <em>One conversation.</em>
           </h1>
           <p className="kl-lede">
-            Drive a real Keysight bench — oscilloscope, power supply, function generator and multimeter —
-            from your browser, or simply ask the lab assistant.
+            Say what you want to measure. The agent plans the steps, drives a Keysight oscilloscope,
+            power supply, function generator and multimeter, reads every result back, and refuses
+            anything unsafe before it reaches the hardware.
           </p>
-          <p className="kl-tagline" key={tagline}>
-            <span className="kl-prompt">›</span> {TAGLINES[tagline]}
-          </p>
-
-          <ul className="kl-instruments">
-            {INSTRUMENTS.map((inst, i) => (
-              <li key={inst.tag} className={`kl-inst kl-${inst.hue}`} style={{ animationDelay: `${0.5 + i * 0.12}s` }}>
-                <span className="kl-inst-tag">{inst.tag}</span>
-                <span className="kl-inst-read">{inst.readout}</span>
-                <span className="kl-inst-model">{inst.model}</span>
-              </li>
-            ))}
-          </ul>
+          <AgentRun />
         </div>
 
         <footer className="kl-hero-foot">
-          <span><ShieldCheck size={14} /> Safety-limited · interlocked · fully audited</span>
+          <span><ShieldCheck size={14} /> Safety-gated · read back · fully audited</span>
           <a href="https://commons.wikimedia.org/wiki/File:Electronics_workbench.jpg" target="_blank" rel="noreferrer">
             Photo: James Bastow, CC BY-SA 2.0
           </a>
         </footer>
       </section>
 
-      {/* ───────── Sign-in side ───────── */}
+      {/* Sign-in side */}
       <main className="kl-panel">
         <div className="kl-panel-inner">
           <div className="kl-brand">
-            <span className="kl-wordmark">KIDS</span>
+            <span className="kl-logo"><Activity size={26} strokeWidth={2.4} /></span>
+            <span className="kl-wordmark">BenchBridge</span>
             <span className="kl-rule" />
-            <span className="kl-product">BenchBridge</span>
+            <span className="kl-product">Agentic lab bench</span>
           </div>
 
           <h2 className="kl-welcome">Welcome back</h2>
@@ -233,8 +265,8 @@ export default function LoginPage({ onLogin }: { onLogin: (session: Session) => 
 
             <p className="kl-hint">
               {role === 'admin'
-                ? 'Admin access is for lab coordinators managing the bench.'
-                : 'Use the credentials issued by your KIDS lab coordinator.'}
+                ? 'Admin access is for whoever runs the bench.'
+                : 'Use the student account you were given.'}
             </p>
           </form>
 
