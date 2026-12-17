@@ -5,6 +5,8 @@ from typing import Any
 import pyvisa
 from safety.units import normalize_fgen_load
 
+from .base import close_visa_session, visa_session_open
+
 
 class FunctionGeneratorDriver:
     """SCPI adapter for 33500B-series instruments, including the 33522B."""
@@ -27,10 +29,7 @@ class FunctionGeneratorDriver:
             self.inst.read_termination = "\n"
             self.inst.write_termination = "\n"
         except Exception as exc:
-            try:
-                self.inst.close()
-            except Exception:
-                pass
+            close_visa_session(self.inst)
             raise ConnectionError(f"Could not configure function generator VISA session {resource!r}: {exc}") from exc
         self._closed = False
         self._channels = {
@@ -48,17 +47,15 @@ class FunctionGeneratorDriver:
             self.inst.write(":SOUR2:VOLT:UNIT VPP")
             self._assert_no_errors()
         except Exception as exc:
-            try:
-                self.inst.write(":OUTP1 OFF")
-                self.inst.write(":OUTP2 OFF")
-                self.drain_errors()
-                self.inst.write("*CLS")
-            except Exception:
-                pass
-            try:
-                self.inst.close()
-            except Exception:
-                pass
+            if visa_session_open(self.inst):
+                try:
+                    self.inst.write(":OUTP1 OFF")
+                    self.inst.write(":OUTP2 OFF")
+                    self.drain_errors()
+                    self.inst.write("*CLS")
+                except Exception:
+                    pass
+            close_visa_session(self.inst)
             raise ConnectionError(f"Could not initialize 33522B safely at {resource!r}: {exc}") from exc
 
     def identity(self) -> str:
@@ -203,7 +200,10 @@ class FunctionGeneratorDriver:
         return result
 
     def close(self) -> None:
-        if self._closed:
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        if not visa_session_open(getattr(self, "inst", None)):
             return
         try:
             try:
@@ -214,8 +214,4 @@ class FunctionGeneratorDriver:
             except Exception:
                 pass
         finally:
-            self._closed = True
-            try:
-                self.inst.close()
-            except Exception:
-                pass
+            close_visa_session(self.inst)

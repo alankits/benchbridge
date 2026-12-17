@@ -9,3 +9,4 @@ PyYAML==6.0.4
 mcp==2.3.0
 openai==3.59.0
 pytest==9.2.0
+pyserial==3.5

@@ -9,6 +9,8 @@ from typing import Any
 import numpy as np
 import pyvisa
 
+from .base import close_visa_session, visa_session_open
+
 
 class ScopeDriver:
     """Small, synchronous SCPI interface for a Keysight DSOX1204G."""
@@ -26,10 +28,7 @@ class ScopeDriver:
             self.inst.timeout = 20000
             self.inst.chunk_size = 1024 * 1024
         except Exception as exc:
-            try:
-                self.inst.close()
-            except Exception:
-                pass
+            close_visa_session(self.inst)
             raise ConnectionError(f"Could not configure DSOX1204G VISA session {resource!r}: {exc}") from exc
         self._closed = False
         self._acquisition_state = "RUN"
@@ -483,7 +482,7 @@ class ScopeDriver:
 
     def safe_shutdown(self) -> None:
         """Turn off Gen Out and verify the output state before closing."""
-        if self._closed:
+        if getattr(self, "_closed", False) or not visa_session_open(getattr(self, "inst", None)):
             return
         try:
             self.inst.write(":WGEN:OUTP 0")
@@ -497,14 +496,11 @@ class ScopeDriver:
             logging.warning("Scope safe shutdown could not reach the VISA session", exc_info=True)
 
     def close(self, safe: bool = True) -> None:
-        if self._closed:
+        if getattr(self, "_closed", False):
             return
         try:
             if safe:
                 self.safe_shutdown()
         finally:
             self._closed = True
-            try:
-                self.inst.close()
-            except Exception:
-                logging.debug("Scope VISA session was already closed or unavailable", exc_info=True)
+            close_visa_session(getattr(self, "inst", None))

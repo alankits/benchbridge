@@ -17,6 +17,8 @@ from types import SimpleNamespace
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect, Query
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -25,6 +27,7 @@ from pydantic import BaseModel, Field
 from data import DataStore
 from drivers.broker import InstrumentBroker, normalize_device_id
 from drivers.factory import create_device_driver, device_resource, load_inventory
+from drivers.matrix import IDENTITY as MATRIX_IDENTITY, READ_COMMANDS as MATRIX_READ_COMMANDS, matrix_device_config
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from agent.config import load_project_env
@@ -36,6 +39,7 @@ load_project_env()
 from agent.run_agent import (
     EXPECTED_TOOLS,
     MAX_TOOL_CALLS,
+    MATRIX_REQUEST,
     SYSTEM_PROMPT,
     compact_tool_payload,
     create_chat_completion_with_retry,
@@ -45,6 +49,7 @@ from agent.run_agent import (
     _tool_call_id,
     _tool_result_payload,
     mcp_tool_to_openai,
+    matrix_command_authorized,
     validate_tool_argument_shape,
     verify_report_citations,
 )
@@ -117,7 +122,8 @@ def _user_requests_fgen_output_on(message: str) -> bool:
 def _tools_for_chat_prompt(tools: list[dict[str, Any]], message: str) -> list[dict[str, Any]]:
     """Keep scope-only requests from paying for or triggering unrelated tools."""
     asks_scope = bool(re.search(r"\bscope\b|\boscilloscope\b|\bch\s*[1-4]\b|\bchannel\s*[1-4]\b|\bgen\s*out\b", message, re.I))
-    asks_other_device = bool(re.search(r"\b(?:psu|power\s+supply|fgen|function\s+generator|dmm|multimeter)\b", message, re.I))
+    asks_other_device = bool(MATRIX_REQUEST.search(message) or re.search(
+        r"\b(?:psu|power\s+supply|fgen|function\s+generator|dmm|multimeter)\b", message, re.I))
     if not asks_scope or asks_other_device:
         return tools
 
@@ -1284,6 +1290,7 @@ class Runtime:
             backend=BACKEND,
             safety_limits=self.safety_limits,
         )
+        self.broker.register_device(matrix_device_config(), backend=BACKEND)
         self.websocket_clients: set[WebSocket] = set()
 
     async def scope_tool(
@@ -1298,8 +1305,13 @@ class Runtime:
             arguments["device_id"] = normalize_device_id(arguments.get("device_id"), expected_device_id)
         shape_error = validate_tool_argument_shape(name, arguments)
         if shape_error:
-            return {"status": "error", "reason": shape_error}
-        requested_device_id = str(arguments.get("device_id", self.broker.primary_device_id))
+            device_id = str(arguments.get("device_id", "matrix" if name == "matrix_command" else self.broker.primary_device_id))
+            call_id = _audit_bridge_refusal(self.status.get("run_id"), name, device_id, source, {}, shape_error)
+            return {"status": "error", "reason": shape_error, "call_id": call_id, "device_id": device_id}
+        if name == "matrix_command":
+            requested_device_id = "matrix"
+        else:
+            requested_device_id = str(arguments.get("device_id", self.broker.primary_device_id))
         if requested_device_id not in self.broker.devices:
             reason = (f"Unknown instrument device_id {requested_device_id!r}; "
                       f"configured devices: {sorted(self.broker.devices)}")
@@ -1307,9 +1319,9 @@ class Runtime:
                 return {"status": "refused", "device_id": requested_device_id, "reason": reason}
             raise HTTPException(status_code=404, detail=reason)
         if self.session is None:
-            device = self.broker.for_device(str(arguments.get("device_id", self.broker.primary_device_id)))
+            device = self.broker.for_device(requested_device_id)
             raise HTTPException(status_code=503, detail=device.error or self.start_error or "Bench service is not connected")
-        device_id = str(arguments.get("device_id", self.broker.primary_device_id))
+        device_id = requested_device_id
         if name == "bench_devices":
             device_id = self.broker.primary_device_id
         device = self.broker.for_device(device_id)
@@ -1334,10 +1346,15 @@ class Runtime:
                     detail = re.sub(r"^Error executing tool \w+:\s*", "", reason_text)
                     detail = re.sub(r"\s*\[type=.*?\]|\s*For further information visit \S+", "", detail)
                     detail = " ".join(detail.split())
+                    call_id = result.get("call_id") or _audit_bridge_refusal(
+                        self.status.get("run_id"), name, device_id, source, {}, detail
+                    )
                     if source != "api":
                         # For the agent this is a refusal it can explain, not a broken instrument.
-                        return {**result, "status": "refused", "reason": f"Invalid arguments, nothing was sent: {detail}"}
-                    raise HTTPException(status_code=400, detail=detail)
+                        return {**result, "status": "refused", "call_id": call_id, "device_id": device_id,
+                                "reason": f"Invalid arguments, nothing was sent: {detail}"}
+                    headers = {"X-BenchBridge-Call-Id": str(call_id)} if call_id else None
+                    raise HTTPException(status_code=400, detail=detail, headers=headers)
                 # A command the instrument rejected (SCPI error queue) does not
                 # mean the link is down; only I/O failures mark it offline.
                 # A latched OVP/OCP is the instrument answering, not a lost link.
@@ -1350,18 +1367,48 @@ class Runtime:
                 if source != "api":
                     return result
                 raise HTTPException(status_code=502, detail=result.get("reason", "Instrument command failed"))
+            if name == "matrix_command":
+                device.connected = True
+                device.error = None
+                device.state["last_reply"] = result["reply"]
+                if arguments["command"] == "STATE?":
+                    device.state["relays"] = result["reply"]
+                elif arguments["command"] == "ALLOFF":
+                    device.state["relays"] = "0" * 16
+                elif arguments["command"] == "ID?":
+                    device.identity = MATRIX_IDENTITY
+                if isinstance(result.get("matrix_state"), dict):
+                    self._apply_safety_state(result)
+                asyncio.create_task(self.broadcast_state())
+                return result
             self._apply_scope_state(name, arguments, result)
             return result
+
+    def _apply_safety_state(self, data: dict[str, Any]) -> None:
+        for source_id in ("psu", "fgen"):
+            if isinstance(data.get(source_id), dict) and source_id in self.broker.devices:
+                self.broker.for_device(source_id).state.update(data[source_id])
+        if isinstance(data.get("wgen"), dict):
+            self.broker.state["wgen"].update(data["wgen"])
+        if "matrix" in self.broker.devices and isinstance(data.get("matrix_state"), dict):
+            self.broker.for_device("matrix").state.update(data["matrix_state"])
+
+    def _sync_device_snapshots(self, result: dict[str, Any]) -> None:
+        for snapshot in result.get("devices", []):
+            if not isinstance(snapshot, dict) or snapshot.get("device_id") not in self.broker.devices:
+                continue
+            device = self.broker.for_device(snapshot["device_id"])
+            device.connected = bool(snapshot.get("connected"))
+            device.identity = snapshot.get("identity")
+            device.error = snapshot.get("error")
+            if isinstance(snapshot.get("state"), dict):
+                device.state.update(snapshot["state"])
 
     def _apply_scope_state(self, name: str, args: dict[str, Any], result: dict[str, Any]) -> None:
         data = result.get("data", result)
         state = self.broker.state
         if name == "all_off":
-            for source_id in ("psu", "fgen"):
-                if isinstance(data.get(source_id), dict) and source_id in self.broker.devices:
-                    self.broker.for_device(source_id).state.update(data[source_id])
-            if isinstance(data.get("wgen"), dict):
-                state["wgen"].update(data["wgen"])
+            self._apply_safety_state(data)
             asyncio.create_task(self.broadcast_state())
             return
         if name == "run_iv_sweep" and "psu" in self.broker.devices:
@@ -1407,8 +1454,10 @@ class Runtime:
             asyncio.create_task(self.broadcast_state(device.device_id))
             return
         if name == "bench_devices":
+            self._sync_device_snapshots(data)
             return
         if name == "bench_status":
+            self._sync_device_snapshots(data)
             self.status = result
             if isinstance(data.get("state"), dict):
                 state.clear()
@@ -1515,6 +1564,7 @@ class Runtime:
             env = os.environ.copy()
             env.update({
                 "BENCH_BACKEND": BACKEND,
+                "BENCHBRIDGE_API_URL": "",  # The API's own MCP child owns the drivers.
                 "BENCH_DB_PATH": str(DB_PATH),
                 "BENCH_SCREENSHOT_DIR": str(SCREENSHOT_DIR),
                 "VISA_RESOURCE": self.broker.resource,
@@ -1556,15 +1606,7 @@ class Runtime:
             ))
             if isinstance(device_payload, dict):
                 _set_audit_source(device_payload, "system")
-                for snapshot in device_payload.get("devices", []):
-                    if not isinstance(snapshot, dict) or snapshot.get("device_id") not in self.broker.devices:
-                        continue
-                    device = self.broker.for_device(str(snapshot["device_id"]))
-                    device.connected = bool(snapshot.get("connected"))
-                    device.identity = snapshot.get("identity")
-                    if isinstance(snapshot.get("state"), dict):
-                        device.state.update(snapshot["state"])
-                    device.error = snapshot.get("error")
+                self._sync_device_snapshots(device_payload)
             if BACKEND == "hardware":
                 await self.scope_tool("scope_read_state", {}, "system")
             self.status_call_id = _tool_call_id(status_payload)
@@ -1591,20 +1633,22 @@ class Runtime:
                 raise RuntimeError(self.start_error) from exc
 
     async def close(self) -> None:
-        for task in list(self.dmm_tasks.values()):
-            task.cancel()
+        tasks = list(self.dmm_tasks.values())
         self.dmm_tasks.clear()
+        client, self.client = self.client, None
+        stack, self.stack = self.stack, None
+        self.session = None
+        for task in tasks:
+            task.cancel()
         try:
-            if self.client is not None:
-                await self.client.close()
-                self.client = None
+            await asyncio.gather(*tasks, return_exceptions=True)
         finally:
             try:
-                if self.stack is not None:
-                    await self.stack.aclose()
-                    self.stack = None
+                if client is not None:
+                    await client.close()
             finally:
-                self.session = None
+                if stack is not None:
+                    await stack.aclose()
 
     async def chat(self, user_message: str) -> dict[str, Any]:
         if self.session is None or self.client is None:
@@ -1629,6 +1673,7 @@ class Runtime:
             skill_nudged = False
             resistance_blocked_sources: dict[str, int | None] = {}
             tool_request_count = 0
+            matrix_revision = 0
             user_requests_resistance = _user_requests_dmm_resistance(user_message)
             user_requests_fgen_output = _user_requests_fgen_output_on(user_message)
             dmm_res_configured = False
@@ -1680,6 +1725,8 @@ class Runtime:
             # Do not offer tools this prompt can never authorize; small models
             # otherwise pick them (e.g. scope_default_setup for "measure CH1").
             hidden_tools = set()
+            if not MATRIX_REQUEST.search(user_message):
+                hidden_tools.add("matrix_command")
             if not user_requests_scope_default_setup:
                 hidden_tools.add("scope_default_setup")
             if not user_requests_setup_slot:
@@ -1917,7 +1964,7 @@ class Runtime:
                         f"{request_name}:{json.dumps(request_args, sort_keys=True, separators=(',', ':'))}"
                     )
                     cost = int(
-                        request_signature not in control_signatures_seen
+                        request_name == "matrix_command" or request_signature not in control_signatures_seen
                         and request_signature not in new_signatures
                     )
                     if tool_request_count + request_cost + cost > MAX_TOOL_CALLS:
@@ -1944,6 +1991,7 @@ class Runtime:
 
                 async def dispatch(tool_call: Any) -> tuple[Any, Any, str, dict[str, Any]]:
                     nonlocal dmm_res_configured, force_final_after_duplicate, unauthorized_control_attempt, interlock_final
+                    nonlocal matrix_revision
                     name = tool_call.function.name
                     args: dict[str, Any] = {}
                     try:
@@ -2043,6 +2091,8 @@ class Runtime:
                                 "duplicate": True,
                             }, name, args
                         signature = f"{name}:{json.dumps(args, sort_keys=True, separators=(',', ':'))}"
+                        if name == "matrix_command" and args.get("command") == "STATE?":
+                            signature = f"{signature}:{matrix_revision}"
                         is_transition_call = str(tool_call.id).startswith(("safe-off-", "safe-resistance-"))
                         if not is_transition_call and signature in dispatched_signatures \
                                 and signature not in successful_control_signatures and signature not in refused_signatures:
@@ -2102,7 +2152,10 @@ class Runtime:
                             refused_unrequested_setup_tools.add(name)
                             return tool_call, {"status": "refused", "reason": reason}, name, args
                         is_safety_transition = str(tool_call.id).startswith("safe-off-") or str(tool_call.id).startswith("safe-resistance-")
-                        if name in _MUTATING_TOOLS and not is_safety_transition and not _user_authorized_control(name, args, auth_message):
+                        matrix_blocked = name == "matrix_command" and not matrix_command_authorized(args.get("command"), user_message)
+                        other_blocked = (name in _MUTATING_TOOLS and not is_safety_transition
+                                         and not _user_authorized_control(name, args, auth_message))
+                        if matrix_blocked or other_blocked:
                             unauthorized_control_attempt = True
                             if signature in refused_signatures:
                                 previous_id = refused_signatures[signature].get("call_id")
@@ -2110,7 +2163,7 @@ class Runtime:
                                     "status": "refused", "duplicate": True, "blocked_by_call_id": previous_id,
                                     "reason": "Repeated control request suppressed; it was already blocked as not requested.",
                                 }, name, args
-                            device_id = str(args.get("device_id", self.broker.primary_device_id))
+                            device_id = "matrix" if matrix_blocked else str(args.get("device_id", self.broker.primary_device_id))
                             refusal = "Control was blocked because this prompt did not explicitly request this instrument change."
                             call_id = None
                             run_id = self.status.get("run_id") if isinstance(self.status, dict) else None
@@ -2186,6 +2239,8 @@ class Runtime:
                         payload = await self.scope_tool(name, args, "llm")
                         if isinstance(payload, dict) and payload.get("status") == "ok":
                             successful_control_signatures[signature] = payload
+                            if name == "matrix_command" and args["command"] not in MATRIX_READ_COMMANDS:
+                                matrix_revision += 1
                             if read_key is not None:
                                 readings_taken[read_key] = payload.get("call_id")
                             elif name in _MUTATING_TOOLS:
@@ -2516,6 +2571,17 @@ class Runtime:
 runtime = Runtime()
 
 
+def _audit_bridge_refusal(run_id, tool, device_id, source, arguments, reason) -> int | None:
+    if run_id is not None:
+        try:
+            with DataStore(DB_PATH) as store:
+                return store.log_call(run_id, tool, arguments, "refused", None, reason, 0.0,
+                                      source=source, device_id=device_id)
+        except sqlite3.Error:
+            logging.exception("Could not audit rejected %s request", tool)
+    return None
+
+
 def _set_audit_source(result: dict[str, Any], source: str) -> None:
     call_id = result.get("call_id")
     if call_id and DB_PATH.exists():
@@ -2564,6 +2630,24 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="BenchBridge Console API", lifespan=lifespan)
+
+
+@app.exception_handler(RequestValidationError)
+async def audit_instrument_validation(request: Request, exc: RequestValidationError) -> JSONResponse:
+    response = await request_validation_exception_handler(request, exc)
+    group = request.url.path.split("/")[3:4] if request.url.path.startswith("/api/v1/") else []
+    run_id = runtime.status.get("run_id")
+    if run_id and group and group[0] in {"scope", "psu", "fgen", "dmm", "matrix", "skills", "bench"}:
+        kind = group[0]
+        device_id = request.path_params.get("device_id", "system" if kind in {"skills", "bench"} else kind)
+        reason = "; ".join(
+            f"{'.'.join(map(str, error['loc']))}: {error['msg']}" for error in exc.errors()
+        )
+        call_id = _audit_bridge_refusal(run_id, request.scope["route"].name, device_id,
+                                        _request_source.get(), {"path": request.url.path}, reason)
+        if call_id:
+            response.headers["X-BenchBridge-Call-Id"] = str(call_id)
+    return response
 
 
 @app.middleware("http")
@@ -2697,7 +2781,7 @@ async def get_status() -> dict[str, Any]:
 
 @app.get("/api/v1/devices")
 async def get_devices() -> dict[str, Any]:
-    if _request_source.get() == "opencode":
+    if _request_source.get() in {"opencode", "llm"}:
         result = await runtime.scope_tool("bench_devices", {}, "api")
         result["devices"] = runtime.broker.snapshot_devices()
         return result
@@ -3130,6 +3214,15 @@ async def scope_get_cursors() -> dict[str, Any]:
 @app.post("/api/v1/scope/cursors")
 async def scope_cursors(request: CursorRequest) -> dict[str, Any]:
     return await runtime.scope_tool("scope_cursors", request.model_dump(), "api")
+
+
+class MatrixRequest(BaseModel):
+    command: str
+
+
+@app.post("/api/v1/matrix/command")
+async def matrix_command(request: MatrixRequest) -> dict[str, Any]:
+    return await runtime.scope_tool("matrix_command", request.model_dump(), "api")
 
 
 @app.post("/api/v1/scope/setup/slot")

@@ -7,6 +7,8 @@ import pyvisa
 
 from safety.units import parse_dmm_range
 
+from .base import close_visa_session
+
 
 class DigitalMultimeterDriver:
     _commands = {"DCV": ":CONF:VOLT:DC", "RES": ":CONF:RES"}
@@ -24,10 +26,7 @@ class DigitalMultimeterDriver:
             self.inst.read_termination = "\n"
             self.inst.write_termination = "\n"
         except Exception as exc:
-            try:
-                self.inst.close()
-            except Exception:
-                pass
+            close_visa_session(self.inst)
             raise ConnectionError(f"Could not configure DMM VISA session {resource!r}: {exc}") from exc
         self.function = "DCV"
         self.settings: dict[str, Any] = {"range": "AUTO", "nplc": 1.0, "auto_zero": True,
@@ -144,10 +143,7 @@ class DigitalMultimeterDriver:
         return result
 
     def close(self) -> None:
-        if self._closed:
+        if getattr(self, "_closed", False):
             return
         self._closed = True
-        try:
-            self.inst.close()
-        except Exception:
-            pass
+        close_visa_session(getattr(self, "inst", None))

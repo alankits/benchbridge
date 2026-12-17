@@ -4,12 +4,12 @@
     "benchbridge": {
       "type": "local",
       "command": [
-        "/home/alans/Projects/benchbridge/.venv/bin/python",
-        "/home/alans/Projects/benchbridge/server/mcp_server.py"
+        "./.venv/bin/python",
+        "-m",
+        "server.mcp_server"
       ],
       "environment": {
-        "BENCHBRIDGE_API_URL": "http://127.0.0.1:8000",
-        "PYTHONPATH": "/home/alans/Projects/benchbridge"
+        "BENCHBRIDGE_API_URL": "http://127.0.0.1:8000"
       },
       "enabled": true
     }

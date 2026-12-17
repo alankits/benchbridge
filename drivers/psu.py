@@ -5,6 +5,8 @@ from typing import Any
 
 import pyvisa
 
+from .base import close_visa_session, visa_session_open
+
 
 class PowerSupplyDriver:
     def __init__(self, resource: str) -> None:
@@ -16,11 +18,11 @@ class PowerSupplyDriver:
             raise ConnectionError(f"Could not open PSU VISA resource {resource!r}: {exc}") from exc
         try:
             self.inst.timeout = 10000
+            if resource.upper().endswith("::SOCKET"):
+                self.inst.read_termination = "\n"
+                self.inst.write_termination = "\n"
         except Exception as exc:
-            try:
-                self.inst.close()
-            except Exception:
-                pass
+            close_visa_session(self.inst)
             raise ConnectionError(f"Could not configure PSU VISA session {resource!r}: {exc}") from exc
         self._closed = False
         self.settings: dict[str, Any] = {"ovp_enabled": True, "ovp_level_v": 5.5, "ocp_enabled": True}
@@ -28,14 +30,12 @@ class PowerSupplyDriver:
             self.inst.write(":OUTP OFF")
             self._assert_no_errors()
         except Exception as exc:
-            try:
-                self.inst.write(":OUTP OFF")
-            except Exception:
-                pass
-            try:
-                self.inst.close()
-            except Exception:
-                pass
+            if visa_session_open(self.inst):
+                try:
+                    self.inst.write(":OUTP OFF")
+                except Exception:
+                    pass
+            close_visa_session(self.inst)
             raise ConnectionError(f"Could not initialize PSU safely at {resource!r}: {exc}") from exc
 
     def identity(self) -> str:
@@ -163,7 +163,10 @@ class PowerSupplyDriver:
         return {"error": "+0,No error", "error_active": False}
 
     def close(self) -> None:
-        if self._closed:
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        if not visa_session_open(getattr(self, "inst", None)):
             return
         try:
             try:
@@ -172,8 +175,4 @@ class PowerSupplyDriver:
             except Exception:
                 pass
         finally:
-            self._closed = True
-            try:
-                self.inst.close()
-            except Exception:
-                pass
+            close_visa_session(self.inst)

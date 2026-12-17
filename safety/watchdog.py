@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import logging
+import os
 import signal
 import sys
 import time
@@ -31,6 +32,21 @@ if str(ROOT) not in sys.path:
 from drivers.factory import load_inventory  # noqa: E402
 
 LOG = logging.getLogger("benchbridge.watchdog")
+SIM_HEARTBEAT_TIMEOUT_S = 2.5
+
+
+def renew_sim_heartbeat(path: Path) -> None:
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(str(time.monotonic()), encoding="ascii")
+    temporary.replace(path)
+
+
+def sim_heartbeat_fresh(path: Path, timeout_s: float = SIM_HEARTBEAT_TIMEOUT_S) -> bool:
+    try:
+        age = time.monotonic() - float(path.read_text(encoding="ascii"))
+    except (OSError, ValueError):
+        return False
+    return 0 <= age < timeout_s
 
 # (device type, commands that switch the outputs off, query and accepted OFF replies)
 OFF_COMMANDS: dict[str, tuple[list[str], list[tuple[str, set[str]]]]] = {
@@ -126,6 +142,8 @@ class Watchdog:
         self.backend = backend
         self.trip_after_s = trip_after_s
         self.interval_s = interval_s
+        heartbeat = os.environ.get("BENCH_SIM_HEARTBEAT")
+        self.heartbeat = Path(heartbeat) if backend == "sim" and heartbeat else None
         self.devices = load_inventory()["devices"]
         self._all_off = all_off or (lambda: visa_all_off(self.devices))
         self._alive = alive or (lambda: server_alive(self.url))
@@ -138,7 +156,7 @@ class Watchdog:
     def trip(self, reason: str) -> None:
         LOG.warning("Server unreachable (%s): switching every source output OFF", reason)
         if self.backend != "hardware":
-            LOG.warning("Simulator backend: no instruments to switch off")
+            LOG.warning("Simulator heartbeat expired; the instrument service switches outputs OFF and clears relays")
             self.tripped = True
             return
         problems = self._all_off()
@@ -150,6 +168,8 @@ class Watchdog:
 
     def step(self) -> None:
         if self._alive():
+            if self.heartbeat is not None:
+                renew_sim_heartbeat(self.heartbeat)
             if not self.armed:
                 LOG.info("Server is up; watchdog armed (trips after %.1f s of silence)", self.trip_after_s)
             self.armed, self.tripped, self.last_seen = True, False, self._clock()
@@ -162,6 +182,8 @@ class Watchdog:
         """Called on SIGTERM/SIGINT: outputs go off if the server is already gone."""
         if self.armed and not self.tripped and not self._alive():
             self.trip("bench stopped")
+        if self.heartbeat is not None:
+            self.heartbeat.unlink(missing_ok=True)
 
     def run(self) -> None:
         def handle(_signum: int, _frame: Any) -> None:
@@ -180,6 +202,9 @@ class Watchdog:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from agent.config import load_project_env
+
+    load_project_env()
     parser = argparse.ArgumentParser(description="BenchBridge safety watchdog")
     parser.add_argument("--backend", choices=["sim", "hardware"], default="sim")
     parser.add_argument("--url", default="http://127.0.0.1:8000/api/health")

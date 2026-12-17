@@ -44,6 +44,8 @@ def _initial_scope_state() -> dict[str, Any]:
 
 
 def _initial_device_state(device_type: str) -> dict[str, Any]:
+    if device_type == "matrix":
+        return {"last_reply": None}
     if device_type == "psu":
         return {"voltage_v": 0.0, "current_limit_a": 0.0, "output_enabled": False,
                 "measured_voltage_v": 0.0, "measured_current_a": 0.0, "power_w": 0.0,

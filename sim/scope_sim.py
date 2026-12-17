@@ -16,7 +16,8 @@ from .bench_model import BENCH
 class SimScopeDriver:
     """Simulate a DSOX1204G connected to a 1 kHz probe-comp signal."""
 
-    def __init__(self) -> None:
+    def __init__(self, bench=BENCH) -> None:
+        self.bench = bench
         self.timebase_s = 0.0002
         self.channels = {
             channel: {"enabled": True, "scale_v": 1.0, "coupling": "DC", "offset_v": 0.0, "probe": 10.0,
@@ -43,7 +44,7 @@ class SimScopeDriver:
         self.display_clear_count = 0
         self.force_trigger_count = 0
         self.active_measurements: list[tuple[int, str]] = []
-        BENCH.scope = self
+        self.bench.scope = self
 
     def __enter__(self) -> "SimScopeDriver":
         return self
@@ -68,8 +69,8 @@ class SimScopeDriver:
             raise ValueError("points must be positive")
         time_s = np.linspace(0.0, 10.0 * self.timebase_s, points, endpoint=False)
         rng = np.random.default_rng()
-        bench_signal = BENCH.channel_signal(channel) if BENCH.active else None
-        if BENCH.active:
+        bench_signal = self.bench.channel_signal(channel) if self.bench.active else None
+        if self.bench.active:
             if bench_signal is None:
                 signal = np.zeros(points)
             else:
@@ -125,8 +126,8 @@ class SimScopeDriver:
         if pair not in self.active_measurements:
             self.active_measurements.append(pair)
         rng = np.random.default_rng()
-        if BENCH.active:
-            return {"channel": channel, "quantity": q, "value": BENCH.measure_scope(channel, q), "unit": units[q]}
+        if self.bench.active:
+            return {"channel": channel, "quantity": q, "value": self.bench.measure_scope(channel, q), "unit": units[q]}
         if q == "phase":
             value = float(rng.normal(0.0, 0.05))
         else:

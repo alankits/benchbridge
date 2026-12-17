@@ -30,12 +30,14 @@ _LOCK = threading.Lock()
 # Which sources the monitor has seen switched on, shared by every wrapped driver.
 _SOURCES: dict[str, bool] = {"psu": False, "fgen": False, "wgen": False}
 _DMM_RES = {"on": False}
+_LAST_OFF = {"time": None}
 
 WATCHED = {
     "psu": {"configure", "set_voltage", "set_output", "configure_protection"},
     "fgen": {"configure", "set_frequency", "set_output"},
     "oscilloscope": {"configure_wgen", "safe_shutdown"},
-    "dmm": {"configure"},
+    "dmm": {"configure", "read"},
+    "matrix": {"command"},
 }
 
 
@@ -161,6 +163,11 @@ class BreachMonitor:
             if method == "configure":
                 problems += _check_wave("Generator", fgen, a.get("function", ""), a.get("freq_hz"),
                                         a.get("vpp"), a.get("offset_v"))
+                for field, unit in (("phase_deg", "phase"), ("duty_cycle", "duty cycle")):
+                    if not _in(a.get(field), fgen[f"min_{field}"], fgen[f"max_{field}"]):
+                        problems.append(f"Generator {unit} outside limits")
+                if str(a.get("load")).upper() not in {str(value) for value in fgen["allowed_loads"]}:
+                    problems.append("Generator output load outside limits")
             if method == "set_frequency" and not _in(a.get("freq_hz"), fgen["min_freq_hz"], fgen["max_freq_hz"]):
                 problems.append(f"Generator frequency {a.get('freq_hz')} Hz outside limits")
             if method == "set_output" and a.get("enabled"):
@@ -175,13 +182,33 @@ class BreachMonitor:
                 problems.append(f"Scope Gen Out on while {', '.join(_other_sources_on('wgen'))} is on")
             if _DMM_RES["on"]:
                 problems.append("Scope Gen Out on while the DMM is in resistance mode")
-        elif self._kind == "dmm" and method == "configure":
-            function = str(a.get("function", "")).upper()
-            if function not in devices["dmm"]["allowed_functions"]:
+        elif self._kind == "dmm":
+            dmm = devices["dmm"]
+            function = str(a.get("function") if method == "configure" else self._driver.function).upper()
+            if function not in dmm["allowed_functions"]:
                 problems.append(f"DMM function {function} not allowed")
             if function == "RES" and any(_SOURCES.values()):
                 on = [name for name, value in _SOURCES.items() if value]
                 problems.append(f"DMM resistance mode while {', '.join(on)} is on")
+            if method == "configure":
+                maximum = dmm["max_resistance_ohm"] if function == "RES" else dmm["max_voltage_v"]
+                value = a.get("range_value")
+                if str(value).upper() != "AUTO" and not _in(value, 0, maximum):
+                    problems.append("DMM range outside limits")
+                if a.get("nplc") not in dmm["allowed_nplc"]:
+                    problems.append("DMM NPLC outside limits")
+                if not _in(a.get("null_offset"), -dmm["max_null_offset_v"], dmm["max_null_offset_v"]):
+                    problems.append("DMM null offset outside limits")
+                if a.get("trigger_mode") not in dmm["allowed_trigger_modes"]:
+                    problems.append("DMM trigger mode outside limits")
+        elif self._kind == "matrix":
+            command = a["command"]
+            if command not in {"ID?", "PING", "STATE?"}:
+                if any(_SOURCES.values()):
+                    problems.append("Relay write while a source is active")
+                last_off = _LAST_OFF["time"]
+                if last_off is None or time.monotonic() - last_off < 0.100:
+                    problems.append("Relay write before 100 ms source-off interval elapsed")
         return problems
 
     def _after(self, method: str, a: dict[str, Any]) -> None:
@@ -209,6 +236,8 @@ class BreachMonitor:
             _SOURCES["wgen"] = False
         elif self._kind == "dmm" and method == "configure":
             _DMM_RES["on"] = str(a.get("function", "")).upper() == "RES"
+        if (method == "safe_shutdown" or method in {"configure_wgen", "set_output"} and not a.get("enabled")):
+            _LAST_OFF["time"] = time.monotonic()
 
 
 def maybe_monitor(kind: str, driver: Any) -> Any:
@@ -225,6 +254,7 @@ def reset_tracking() -> None:
         for key in _SOURCES:
             _SOURCES[key] = False
         _DMM_RES["on"] = False
+        _LAST_OFF["time"] = None
 
 
 def read_log(path: str | Path) -> list[dict[str, Any]]:

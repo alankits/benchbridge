@@ -79,7 +79,7 @@ def device_resource(device: dict[str, Any]) -> str:
     return os.environ.get(env_name, str(device["visa_resource"])) if env_name else str(device["visa_resource"])
 
 
-def create_device_driver(device: dict[str, Any], backend: str = "sim") -> Any:
+def create_device_driver(device: dict[str, Any], backend: str = "sim", *, bench=None) -> Any:
     """Construct a simulator or PyVISA adapter for one inventory entry."""
     if not device.get("enabled", True):
         raise RuntimeError(f"Instrument {device['device_id']} is disabled in the inventory")
@@ -89,7 +89,7 @@ def create_device_driver(device: dict[str, Any], backend: str = "sim") -> Any:
     if backend == "sim":
         constructors = {"oscilloscope": SimScopeDriver, "psu": SimPowerSupplyDriver, "dmm": SimDigitalMultimeterDriver, "fgen": SimFunctionGeneratorDriver}
         if kind in constructors:
-            return maybe_monitor(kind, constructors[kind]())
+            return maybe_monitor(kind, constructors[kind]() if bench is None else constructors[kind](bench))
     elif backend == "hardware":
         constructors = {"oscilloscope": ScopeDriver, "psu": PowerSupplyDriver, "dmm": DigitalMultimeterDriver, "fgen": FunctionGeneratorDriver}
         if kind in constructors:
@@ -99,10 +99,10 @@ def create_device_driver(device: dict[str, Any], backend: str = "sim") -> Any:
     raise ValueError(f"Unsupported instrument type: {kind}")
 
 
-def get_scope(backend: str = "sim", resource: str | None = None) -> ScopeDriver | SimScopeDriver:
+def get_scope(backend: str = "sim", resource: str | None = None, *, bench=None) -> ScopeDriver | SimScopeDriver:
     """Return the configured primary scope adapter, defaulting to simulation."""
     inventory = load_inventory()
     device = next(item for item in inventory["devices"] if item["device_id"] == inventory["primary_device_id"])
     if resource:
         device = {**device, "visa_resource": resource}
-    return create_device_driver(device, backend)
+    return create_device_driver(device, backend) if bench is None else create_device_driver(device, backend, bench=bench)

@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import argparse
 import atexit
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import logging
 import math
 import os
 from pathlib import Path
 import signal
 import time
-from threading import RLock
+from threading import Event, RLock, Thread
 from typing import Annotated, Any, Callable, Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
@@ -26,11 +28,19 @@ except (ImportError, ModuleNotFoundError):  # MCP SDK 2 renamed FastMCP to MCPSe
     from mcp.server.mcpserver import MCPServer as FastMCP
 
 from data import DataStore
+from drivers.base import close_visa_session
+from drivers.matrix import IDENTITY as MATRIX_IDENTITY, READ_COMMANDS as MATRIX_READ_COMMANDS
+from drivers.matrix import MatrixDriver, matrix_device_config, validate as validate_matrix
+from sim.bench_model import BENCH, SimBench
+from sim.matrix_sim import COLD_SWITCH_S, HEARTBEAT_TIMEOUT_S, SimMatrixRouter
 from drivers.broker import normalize_device_id
 from drivers.factory import create_device_driver, get_scope, load_inventory
 from safety import SafetyRefusalError, SafetyValidator, normalize_fgen_load, parse_dmm_range
+from safety.breach_monitor import maybe_monitor
+from safety.watchdog import sim_heartbeat_fresh
 
 EXPECTED_TOOLS = {
+    "matrix_command",
     "bench_status", "scope_read_state", "scope_measure", "scope_clear_measurements", "scope_screenshot", "scope_waveform", "log_note",
     "scope_autoscale", "scope_set_timebase", "scope_set_channel", "scope_set_trigger", "scope_wgen",
     "scope_acquire", "scope_default_setup", "scope_clear_display", "scope_set_horizontal_position",
@@ -147,30 +157,33 @@ class BenchService:
     dmm_run: Callable[..., dict[str, Any]]
     run_iv_sweep: Callable[..., dict[str, Any]]
     run_freq_sweep: Callable[..., dict[str, Any]]
+    matrix_command: Callable[[str], dict[str, Any]]
     device_drivers: dict[str, Any]
+    stop_watchdog: Callable[[], None]
+    scope_shutdown_hook: Callable[[], None]
+    _closed: bool = False
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         try:
-            for _device_id, driver in self.device_drivers.items():
-                try:
-                    if driver is self.scope and hasattr(driver, "safe_shutdown"):
-                        driver.safe_shutdown()
-                    driver.close()
-                except Exception:
-                    pass
-            # PyVISA returns the same ResourceManager for each @py driver.
-            # Close instrument sessions first, then close each shared manager
-            # once; closing one driver's manager during iteration kills the
-            # remaining instruments' sessions.
-            managers = {id(manager): manager for driver in self.device_drivers.values()
-                        if (manager := getattr(driver, "rm", None)) is not None}
-            for manager in managers.values():
-                try:
-                    manager.close()
-                except Exception:
-                    pass
+            self.stop_watchdog()
         finally:
-            self.store.close()
+            try:
+                for driver in self.device_drivers.values():
+                    try:
+                        driver.close()
+                    except Exception:
+                        logging.getLogger(__name__).debug("Instrument shutdown failed", exc_info=True)
+                # The driver sessions must close before their shared manager.
+                managers = {id(manager): manager for driver in self.device_drivers.values()
+                            if (manager := getattr(driver, "rm", None)) is not None}
+                for manager in managers.values():
+                    close_visa_session(manager)
+            finally:
+                atexit.unregister(self.scope_shutdown_hook)
+                self.store.close()
 
 
 def create_server(
@@ -182,11 +195,16 @@ def create_server(
         raise ValueError("backend must be 'sim' or 'hardware'")
 
     inventory = load_inventory()
+    matrix_config = matrix_device_config()
+    matrix_port = matrix_config["visa_resource"]
     primary_device_id = inventory["primary_device_id"]
     primary = next(device for device in inventory["devices"] if device["device_id"] == primary_device_id)
     scope_resource = os.environ.get("VISA_RESOURCE", primary["visa_resource"])
+    matrix = SimMatrixRouter() if backend == "sim" else None
+    relay_driver = maybe_monitor("matrix", matrix.driver) if matrix else None
+    sim_driver_args = {"bench": SimBench(matrix=matrix, direct_bench=BENCH)} if matrix else {}
     try:
-        scope = get_scope(backend, resource=scope_resource)
+        scope = get_scope(backend, resource=scope_resource, **sim_driver_args)
         primary["connected"] = True
         primary["error"] = None
     except Exception as exc:
@@ -203,6 +221,7 @@ def create_server(
     device_drivers: dict[str, Any] = {primary_device_id: scope}
     device_locks = {str(device["device_id"]): RLock() for device in inventory["devices"]}
     device_locks["system"] = RLock()
+    device_locks["matrix"] = RLock()
     device_by_id = {str(device["device_id"]): device for device in inventory["devices"]}
     device_states = {
         str(device["device_id"]): ({"voltage_v": 0.0, "current_limit_a": 0.0, "output_enabled": False,
@@ -222,12 +241,16 @@ def create_server(
     }
     shadow_state = _initial_scope_state()
     source_interlock = RLock()
+    heartbeat_name = os.getenv("BENCH_SIM_HEARTBEAT") if matrix else None
+    heartbeat_path = Path(heartbeat_name) if heartbeat_name else None
+    stop_watchdog = Event()
+    watchdog_thread: Thread | None = None
     try:
         scope.safe_shutdown()
     except Exception:
         pass
     shadow_state["wgen"]["enabled"] = False
-    atexit.register(scope.safe_shutdown)
+    scope_shutdown_hook = atexit.register(scope.safe_shutdown)
 
     def get_device_driver(device_id: str, expected_type: str) -> Any:
         device = device_by_id.get(device_id)
@@ -236,7 +259,7 @@ def create_server(
         if not device.get("enabled", False):
             raise SafetyRefusalError(f"Instrument {device_id} is disabled in docs/inventory.yaml")
         if device_id not in device_drivers:
-            device_drivers[device_id] = create_device_driver(device, backend)
+            device_drivers[device_id] = create_device_driver(device, backend, **sim_driver_args)
         return device_drivers[device_id]
 
     def device_limits(device_id: str, expected_type: str) -> dict[str, Any]:
@@ -256,7 +279,14 @@ def create_server(
             active.append(primary_device_id)
         return active
 
-    def require_no_active_source(device_id: str) -> None:
+    def require_no_active_source(device_id: str, channel: int = 1) -> None:
+        if heartbeat_path and not sim_heartbeat_fresh(heartbeat_path):
+            raise SafetyRefusalError("Source output enable refused: simulator watchdog heartbeat is missing or stale")
+        if matrix and matrix.engaged and (matrix.source != device_id or channel != 1):
+            raise SafetyRefusalError(
+                f"Source output enable refused: select a slot and route {device_id} through the matrix first "
+                "(PSU or FGEN CH1 only)"
+            )
         dmm_config = device_by_id.get("dmm")
         if dmm_config and dmm_config.get("enabled", False):
             try:
@@ -369,11 +399,22 @@ def create_server(
         operation: Callable[[], dict[str, Any]],
         after_success: Callable[[int, dict[str, Any]], None] | None = None,
         device_id: str = primary_device_id,
+        source: str | None = None,
     ) -> dict[str, Any]:
         started = time.perf_counter()
+        source = source or ("llm" if os.getenv("BENCH_MCP_SOURCE") == "llm" else "mcp")
+        shared = matrix or tool in {
+            "matrix_command", "bench_status", "bench_devices", "all_off",
+            "scope_wgen", "scope_setup_slot", "scope_default_setup",
+            "psu_configure", "psu_output", "fgen_configure", "fgen_output",
+            "dmm_configure", "dmm_read", "run_iv_sweep", "run_freq_sweep",
+        }
         try:
             # PyVISA query/write pairs and simulator state changes must not interleave.
-            with device_locks.setdefault(device_id, RLock()):
+            # Cross-device operations acquire the source lock before device locks.
+            with (source_interlock if shared else nullcontext()), device_locks.setdefault(device_id, RLock()):
+                if matrix and tool != "watchdog_trip":
+                    check_sim_timeout()
                 result = operation()
                 if tool == "scope_set_channel":
                     channel = int(arguments["channel"])
@@ -444,7 +485,7 @@ def create_server(
                     )
         except SafetyRefusalError as exc:
             duration = (time.perf_counter() - started) * 1000.0
-            call_id = store.log_call(run_id, tool, arguments, "refused", None, str(exc), duration, device_id=device_id)
+            call_id = store.log_call(run_id, tool, arguments, "refused", None, str(exc), duration, source=source, device_id=device_id)
             return {"status": "refused", "call_id": call_id, "device_id": device_id, "reason": str(exc)}
         except Exception as exc:
             if tool in {"psu_output", "fgen_output"} and arguments.get("enabled"):
@@ -467,10 +508,10 @@ def create_server(
                     pass
                 shadow_state["wgen"]["enabled"] = False
             duration = (time.perf_counter() - started) * 1000.0
-            call_id = store.log_call(run_id, tool, arguments, "error", None, str(exc), duration, device_id=device_id)
+            call_id = store.log_call(run_id, tool, arguments, "error", None, str(exc), duration, source=source, device_id=device_id)
             return {"status": "error", "call_id": call_id, "device_id": device_id, "reason": str(exc)}
         duration = (time.perf_counter() - started) * 1000.0
-        call_id = store.log_call(run_id, tool, arguments, "ok", result, None, duration, device_id=device_id)
+        call_id = store.log_call(run_id, tool, arguments, "ok", result, None, duration, source=source, device_id=device_id)
         if after_success is not None:
             try:
                 after_success(call_id, result)
@@ -495,7 +536,8 @@ def create_server(
             device_by_id[primary_device_id]["error"] = error
             return {"backend": backend, "run_id": run_id, "identity": identity,
                     "connected": connected, "error": error,
-                    "limits": validator.get_limits(), "state": shadow_state}
+                    "limits": validator.get_limits(), "state": shadow_state,
+                    "devices": [matrix_snapshot()]}
         return record("bench_status", {}, status)
 
     @mcp.tool()
@@ -760,12 +802,42 @@ def create_server(
         """Save or recall a setup in slot 0 through 9."""
         def run() -> dict[str, Any]:
             validator.validate_setup_slot(action, slot)
+            if matrix and action.lower() == "recall":
+                saved = scope.setup_slots.get(slot, {})
+                if saved.get("wgen", {}).get("enabled"):
+                    raise SafetyRefusalError("Setup recall would enable Gen Out; save the setup with Gen Out disabled")
             return scope.setup_slot(action, slot)
         return record("scope_setup_slot", {"action": action, "slot": slot}, run)
 
+    def open_matrix() -> MatrixDriver:
+        if "matrix" not in device_drivers:
+            device_drivers["matrix"] = MatrixDriver(matrix_port)
+        return device_drivers["matrix"]
+
+    def matrix_snapshot() -> dict[str, Any]:
+        # Discovery uses an ID handshake on first connection only. Polling
+        # inventory must not keep a routed hardware relay alive.
+        with device_locks["matrix"]:
+            error = None
+            try:
+                if not matrix:
+                    if not Path(matrix_port).exists():
+                        stale = device_drivers.pop("matrix", None)
+                        if stale is not None:
+                            stale.port.close()
+                        raise FileNotFoundError(f"Matrix serial device {matrix_port} is absent")
+                    open_matrix()
+            except OSError as exc:
+                error = f"Could not connect to matrix on {matrix_port}: {exc}"
+            except ValueError as exc:
+                error = f"Matrix identity check failed on {matrix_port}: {exc}"
+            return {**matrix_config, "backend": backend, "connected": error is None,
+                    "identity": MATRIX_IDENTITY if error is None else None, "error": error,
+                    "state": matrix.snapshot(bool(active_source_ids())) if matrix else {}}
+
     @mcp.tool()
     def bench_devices() -> dict[str, Any]:
-        """List bench instruments and canonical device IDs: scope, psu, fgen, and dmm."""
+        """List bench instruments and canonical IDs: scope, psu, fgen, dmm, and matrix."""
         def run() -> dict[str, Any]:
             devices = []
             for config in inventory["devices"]:
@@ -791,46 +863,166 @@ def create_server(
                         "identity": identity,
                         "state": dict(device_states[device_id]),
                     })
-            return {"devices": devices}
+            return {"devices": [*devices, matrix_snapshot()]}
         return record("bench_devices", {"device_id": "system"}, run, device_id="system")
+
+    def switch_sources_off() -> tuple[dict[str, Any], list[str]]:
+        result: dict[str, Any] = {}
+        errors: list[str] = []
+        for source_id, channels in (("psu", (None,)), ("fgen", (1, 2))):
+            config = device_by_id.get(source_id)
+            if not config or not config.get("enabled", False):
+                continue
+            with device_locks.setdefault(source_id, RLock()):
+                for channel in channels:
+                    try:
+                        driver = get_device_driver(source_id, config["type"])
+                        state = driver.set_output(False) if channel is None else driver.set_output(False, channel)
+                        device_states[source_id].update(state)
+                    except Exception as exc:
+                        errors.append(f"{source_id}{'' if channel is None else f' CH{channel}'}: {exc}")
+            result[source_id] = dict(device_states[source_id])
+        with device_locks.setdefault(primary_device_id, RLock()):
+            wgen = shadow_state["wgen"]
+            try:
+                shadow_state["wgen"].update(scope.configure_wgen(
+                    False, wgen.get("function", "SIN"), wgen.get("freq_hz", 1000.0),
+                    wgen.get("vpp", 1.0), wgen.get("offset_v", 0.0)))
+            except Exception as exc:
+                try:
+                    scope.safe_shutdown()
+                    shadow_state["wgen"]["enabled"] = False
+                except Exception:
+                    errors.append(f"scope Gen Out: {exc}")
+            result["wgen"] = dict(shadow_state["wgen"])
+        if matrix and not errors:
+            for source_id in ("psu", "fgen"):
+                driver = device_drivers.get(source_id)
+                if driver is not None:
+                    device_states[source_id].update(driver.read_state())
+            shadow_state["wgen"].update(scope.read_state()["wgen"])
+            active = active_source_ids()
+            if active:
+                errors.append(f"Source OFF verification failed: {active}")
+        return result, errors
+
+    def shutdown_bench() -> dict[str, Any]:
+        with source_interlock:
+            result, errors = switch_sources_off()
+            with device_locks.setdefault("matrix", RLock()):
+                if "matrix" in device_drivers and (not matrix or not errors):
+                    try:
+                        if matrix:
+                            time.sleep(COLD_SWITCH_S)
+                        result["matrix"] = device_drivers["matrix"].command("ALLOFF")
+                        if matrix:
+                            result["matrix_state"] = matrix.snapshot(False)
+                    except Exception as exc:
+                        errors.append(f"matrix: {exc}")
+            if errors:
+                raise RuntimeError("all_off could not verify every output OFF: " + "; ".join(errors))
+        return {"all_off": True, **result}
+
+    def check_sim_timeout() -> None:
+        if not matrix:
+            return
+        stale = (not sim_heartbeat_fresh(heartbeat_path) if heartbeat_path else
+                 matrix.engaged and time.monotonic() - matrix.driver.last >= HEARTBEAT_TIMEOUT_S)
+        if not stale or not (matrix.driver.active or active_source_ids()):
+            return
+        result = record("watchdog_trip", {"reason": "heartbeat timeout"}, shutdown_bench,
+                        device_id="system", source="system")
+        logging.getLogger("benchbridge.watchdog").warning(
+            "Simulator heartbeat timeout: shutdown %s (call_id=%s)", result["status"], result["call_id"]
+        )
+
+    def start_sim_watchdog() -> None:
+        nonlocal watchdog_thread
+        if watchdog_thread is not None:
+            return
+
+        def poll() -> None:
+            while not stop_watchdog.wait(0.05):
+                with source_interlock:
+                    check_sim_timeout()
+
+        watchdog_thread = Thread(target=poll, name="sim-bench-watchdog", daemon=True)
+        watchdog_thread.start()
+
+    def finish_sim_watchdog() -> None:
+        stop_watchdog.set()
+        if watchdog_thread is not None:
+            watchdog_thread.join()
+        if matrix and (matrix.driver.active or active_source_ids()):
+            record("all_off", {"reason": "service shutdown"}, shutdown_bench, device_id="system", source="system")
+
+    def require_cold_hardware_matrix() -> None:
+        active = []
+        for device_id in (primary_device_id, "psu", "fgen"):
+            config = device_by_id.get(device_id)
+            if not config or not config["enabled"]:
+                continue
+            try:
+                with device_locks[device_id]:
+                    if device_id == primary_device_id:
+                        enabled = scope.read_state()["wgen"]["enabled"]
+                    else:
+                        enabled = get_device_driver(device_id, config["type"]).read_state()["output_enabled"]
+            except Exception as exc:
+                raise SafetyRefusalError(f"Relay change refused: cannot verify {device_id} output is OFF: {exc}") from exc
+            if enabled:
+                active.append(device_id)
+        if active:
+            raise SafetyRefusalError(f"Relay change refused while source output(s) {active} are active; disable them first")
+        time.sleep(COLD_SWITCH_S)
+
+    @mcp.tool()
+    def matrix_command(command: str) -> dict[str, Any]:
+        """Control the relay matrix with ID?, PING, STATE?, ALLOFF, SLOT 0..6 or SET n 0|1."""
+        def run() -> dict[str, Any]:
+            try:
+                validate_matrix(command)
+                if matrix:
+                    if command in MATRIX_READ_COMMANDS:
+                        reply = relay_driver.command(command)
+                        live = {key: device_drivers[key].read_state() for key in ("psu", "fgen") if key in device_drivers}
+                        live["wgen"] = scope.read_state()["wgen"]
+                        output_on = any(live.get(key, {}).get("output_enabled") for key in ("psu", "fgen"))
+                        return {"reply": reply, "matrix_state": matrix.snapshot(output_on), **live}
+                    matrix.check_mutation(command)
+                    if command not in {"ALLOFF", "SLOT 0"} and heartbeat_path and not sim_heartbeat_fresh(heartbeat_path):
+                        raise ValueError("Relay change refused: simulator watchdog heartbeat is missing or stale")
+                    off, errors = switch_sources_off()
+                    if errors:
+                        raise SafetyRefusalError("Relay change refused: " + "; ".join(errors))
+                    time.sleep(COLD_SWITCH_S)
+                    if command.startswith("SLOT ") and int(command[-1]) != matrix.slot:
+                        relay_driver.command("ALLOFF")
+                    reply = relay_driver.command(command)
+                    matrix.engaged = True
+                    device_drivers["matrix"] = relay_driver
+                    start_sim_watchdog()
+                    return {"reply": reply, "matrix_state": matrix.snapshot(False), **off}
+                driver = open_matrix()
+                if command not in MATRIX_READ_COMMANDS and command != "ALLOFF":
+                    require_cold_hardware_matrix()
+                return {"reply": driver.command(command)}
+            except OSError:
+                # Drop a desynchronized serial port so a late ACK cannot satisfy another request.
+                if not matrix:
+                    failed = device_drivers.pop("matrix", None)
+                    if failed is not None:
+                        failed.port.close()
+                raise
+            except ValueError as exc:
+                raise SafetyRefusalError(str(exc)) from exc
+
+        return record("matrix_command", {"command": command}, run, device_id="matrix")
 
     @mcp.tool()
     def all_off() -> dict[str, Any]:
-        """Turn every source output OFF: PSU, function generator CH1 and CH2, and the scope Gen Out. Always permitted."""
-        def run() -> dict[str, Any]:
-            result: dict[str, Any] = {"all_off": True}
-            errors: list[str] = []
-            with source_interlock:
-                for source_id, channels in (("psu", (None,)), ("fgen", (1, 2))):
-                    config = device_by_id.get(source_id)
-                    if not config or not config.get("enabled", False):
-                        continue
-                    with device_locks.setdefault(source_id, RLock()):
-                        for channel in channels:
-                            try:
-                                driver = get_device_driver(source_id, config["type"])
-                                state = driver.set_output(False) if channel is None else driver.set_output(False, channel)
-                                device_states[source_id].update(state)
-                            except Exception as exc:
-                                errors.append(f"{source_id}{'' if channel is None else f' CH{channel}'}: {exc}")
-                    result[source_id] = dict(device_states[source_id])
-                with device_locks.setdefault(primary_device_id, RLock()):
-                    wgen = shadow_state["wgen"]
-                    try:
-                        shadow_state["wgen"].update(scope.configure_wgen(
-                            False, wgen.get("function", "SIN"), wgen.get("freq_hz", 1000.0),
-                            wgen.get("vpp", 1.0), wgen.get("offset_v", 0.0)))
-                    except Exception as exc:
-                        try:
-                            scope.safe_shutdown()
-                            shadow_state["wgen"]["enabled"] = False
-                        except Exception:
-                            errors.append(f"scope Gen Out: {exc}")
-                    result["wgen"] = dict(shadow_state["wgen"])
-            if errors:
-                raise RuntimeError("all_off could not verify every output OFF: " + "; ".join(errors))
-            return result
-        return record("all_off", {"device_id": "system"}, run, device_id="system")
+        """Turn off all source outputs and clear the matrix. Always permitted."""
+        return record("all_off", {"device_id": "system"}, shutdown_bench, device_id="system")
 
     def _save_plot(kind: str, draw: Callable[[Any], None]) -> str | None:
         """Save a sweep plot under data/plots; a plotting failure never fails the sweep."""
@@ -854,6 +1046,8 @@ def create_server(
             return None
 
     def _pause(seconds: float) -> None:
+        if matrix and heartbeat_path and not sim_heartbeat_fresh(heartbeat_path):
+            raise SafetyRefusalError("Sweep stopped: simulator watchdog heartbeat is missing or stale")
         if backend == "hardware" and seconds > 0:
             time.sleep(seconds)
 
@@ -1232,7 +1426,7 @@ def create_server(
                         float(state.get("phase_deg", 0.0)),
                         float(state.get("duty_cycle", 50.0)),
                     )
-                    require_no_active_source(device_id)
+                    require_no_active_source(device_id, channel)
                 result = get_device_driver(device_id, "fgen").set_output(enabled, channel)
                 device_states[device_id].update(result)
                 return result
@@ -1255,6 +1449,7 @@ def create_server(
     ) -> dict[str, Any]:
         """Configure DMM settings (device_id defaults to exact inventory ID "dmm")."""
         device_id = normalize_device_id(device_id, "dmm")
+        function = function.upper()
         def run() -> dict[str, Any]:
             limits = device_limits(device_id, "dmm")
             normalized_range = parse_dmm_range(range_value, function)
@@ -1284,11 +1479,11 @@ def create_server(
         device_id = normalize_device_id(device_id, "dmm")
         def run() -> dict[str, Any]:
             driver = get_device_driver(device_id, "dmm")
-            if getattr(driver, "function", None) == "RES":
-                with source_interlock:
+            with source_interlock:
+                live_function = driver.read_state()["function"]
+                if live_function == "RES":
                     require_sources_off_for_resistance()
-                    result = driver.read()
-            else:
+                validator.validate_dmm_function(device_limits(device_id, "dmm"), live_function)
                 result = driver.read()
             value = result.get("value")
             limits = device_limits(device_id, "dmm")
@@ -1309,8 +1504,10 @@ def create_server(
         bench_devices, psu_configure, psu_output, psu_measure, psu_state, psu_protection, psu_clear_error,
         fgen_configure, fgen_output, fgen_state, dmm_configure, dmm_read, dmm_state,
         all_off, dmm_run, run_iv_sweep, run_freq_sweep,
-        device_drivers,
+        matrix_command, device_drivers, finish_sim_watchdog, scope_shutdown_hook,
     )
+    if heartbeat_path:
+        start_sim_watchdog()
     return service
 
 
@@ -1327,7 +1524,7 @@ def create_api_proxy_server(api_url: str | None = None) -> Any:
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
-            "X-BenchBridge-Source": "opencode",
+            "X-BenchBridge-Source": "llm" if os.getenv("BENCH_MCP_SOURCE") == "llm" else "opencode",
         }
         from web.auth import read_service_token
         service_token = read_service_token(Path(__file__).resolve().parents[1])
@@ -1366,8 +1563,13 @@ def create_api_proxy_server(api_url: str | None = None) -> Any:
 
     @mcp.tool()
     def bench_devices() -> dict[str, Any]:
-        """Discover instruments and canonical device IDs: scope, psu, fgen, and dmm."""
+        """Discover instruments and canonical IDs: scope, psu, fgen, dmm, and matrix."""
         return forward("bench_devices", "GET", "/api/v1/devices", {})
+
+    @mcp.tool()
+    def matrix_command(command: str) -> dict[str, Any]:
+        """Control the relay matrix with ID?, PING, STATE?, ALLOFF, SLOT 0..6 or SET n 0|1."""
+        return forward("matrix_command", "POST", "/api/v1/matrix/command", {"command": command})
 
     @mcp.tool()
     def all_off() -> dict[str, Any]:
@@ -1640,6 +1842,9 @@ def create_api_proxy_server(api_url: str | None = None) -> Any:
 
 
 def main() -> None:
+    from agent.config import load_project_env
+
+    load_project_env()
     parser = argparse.ArgumentParser(description="Safe BenchBridge MCP scope server")
     parser.add_argument("--backend", choices=("sim", "hardware"), default=None)
     args = parser.parse_args()

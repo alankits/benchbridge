@@ -75,7 +75,7 @@ const initialMessage: ChatMessage = {
   text: 'Hi! I can drive the bench for you. Ask me to **characterise a channel**, **capture a screenshot**, or **set a source**. Every step is checked against the safety limits and tagged with a call ID.',
 }
 const DEVICE_LABEL: Record<DeviceSnapshot['type'], string> = {
-  oscilloscope: 'Scope', psu: 'Power supply', fgen: 'Func gen', dmm: 'Multimeter',
+  oscilloscope: 'Scope', psu: 'Power supply', fgen: 'Func gen', dmm: 'Multimeter', matrix: 'Matrix',
 }
 const quickPrompts = [
   'Characterise CH1',

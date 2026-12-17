@@ -184,6 +184,13 @@ export default function MultiInstrumentPanel({ device }: Props) {
     if (value != null) setHistory((previous) => [{ value, time: new Date().toLocaleTimeString() }, ...previous].slice(0, 24))
   }, [device.type, dmmRunning, liveValue, liveOverload, liveReadAt])
 
+  if (device.type === 'matrix') {
+    const relays = device.state.relays
+    return <InstrumentChassis device={device} error="">
+      <StatusLine label="Last relay readback (K1 first)" value={typeof relays === 'string' ? relays : 'Pending'} />
+    </InstrumentChassis>
+  }
+
   if (device.type === 'fgen') {
     const activeChannel = (device.state.channels as Record<string, Payload> | undefined)?.[String(fgenChannel)]
     const outputOn = Boolean(activeChannel?.channel_output_enabled ?? device.state.channel_output_enabled ?? device.state.output_enabled)
@@ -305,7 +312,7 @@ export default function MultiInstrumentPanel({ device }: Props) {
 
 function InstrumentChassis({ device, children, error, dialog }: { device: DeviceSnapshot; children: ReactNode; error: string; dialog?: ReactNode }) {
   return <section className="instrument-chassis panel-shell">
-    <div className="instrument-chassis-header"><div><div className="eyebrow">Keysight instrument console · {device.backend}</div><h2><Activity size={17} />{device.model}</h2><code>{device.device_id} · {device.identity ?? 'Identity pending'}</code></div><span className={`aux-status ${device.connected ? 'online' : 'offline'}`}><i />{device.connected ? 'ONLINE' : 'OFFLINE'}</span></div>
+    <div className="instrument-chassis-header"><div><div className="eyebrow">{device.type === 'matrix' ? 'Relay controller' : 'Keysight instrument console'} · {device.backend}</div><h2><Activity size={17} />{device.model}</h2><code>{device.device_id} · {device.identity ?? 'Identity pending'}</code></div><span className={`aux-status ${device.connected ? 'online' : 'offline'}`}><i />{device.connected ? 'ONLINE' : 'OFFLINE'}</span></div>
     <div className="instrument-chassis-content">{children}</div>
     {error && <p className="aux-error" role="alert">{error}</p>}
     {dialog}

@@ -12,7 +12,8 @@ from .bench_model import BENCH
 
 
 class SimPowerSupplyDriver:
-    def __init__(self) -> None:
+    def __init__(self, bench=BENCH) -> None:
+        self.bench = bench
         self.voltage_v = 0.0
         self.current_limit_a = 0.0
         self.output_enabled = False
@@ -21,7 +22,7 @@ class SimPowerSupplyDriver:
         self.ocp_enabled = False   # as the real bench after startup (limits.yaml ocp_enabled_default)
         self.error_active = False
         self.tripped: list[str] = []        # latched protections: "over-voltage", "over-current"
-        BENCH.psu = self
+        self.bench.psu = self
 
     def identity(self) -> str:
         return "KEYSIGHT TECHNOLOGIES,E36103B,SIMPSU001,SIM-1.0"
@@ -37,9 +38,9 @@ class SimPowerSupplyDriver:
 
     def _check_protection(self) -> None:
         """Latch a trip, like the real supply, when the present operating point violates a protection."""
-        if not (self.output_enabled and BENCH.active):
+        if not (self.output_enabled and self.bench.active):
             return
-        _voltage, _current, mode = BENCH.psu_operating_point(self.voltage_v, self.current_limit_a, True)
+        _voltage, _current, mode = self.bench.psu_operating_point(self.voltage_v, self.current_limit_a, True)
         trips = []
         if self.ovp_enabled and self.voltage_v > self.ovp_level_v:
             trips.append("over-voltage")
@@ -78,8 +79,8 @@ class SimPowerSupplyDriver:
 
     def measure(self) -> dict[str, float | str]:
         self._check_protection()
-        if BENCH.active:
-            return BENCH.psu_measure(self.voltage_v, self.current_limit_a, self.output_enabled)
+        if self.bench.active:
+            return self.bench.psu_measure(self.voltage_v, self.current_limit_a, self.output_enabled)
         voltage = self.voltage_v if self.output_enabled else 0.0
         current = min(voltage / 100.0, self.current_limit_a) if self.output_enabled else 0.0
         return {"measured_voltage_v": voltage, "measured_current_a": current,

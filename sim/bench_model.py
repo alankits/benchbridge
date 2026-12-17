@@ -98,6 +98,7 @@ MODELS: dict[str, DeviceModel] = {
                                     response=_rc_lowpass_loaded(1600.0, 100e-9, 100.0)),
 }
 TWO_TERMINAL_MYSTERY = ("resistor_1k", "diode_1n4148", "led_red", "led_blue", "zener_2v7_reverse")
+SLOT_PARTS = ("resistor_1k", "diode_1n4148", "led_red", "zener_2v7_reverse", "rlc_bandpass", "rc_lowpass")
 
 
 def _noisy(value: float, rng: random.Random) -> float:
@@ -124,7 +125,7 @@ def read_state() -> dict[str, Any] | None:
 class SimBench:
     """Shared state that ties the simulated instruments to one simulated part."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, matrix=None, direct_bench=None) -> None:
         self.fgen: Any = None
         self.psu: Any = None
         self.scope: Any = None
@@ -132,6 +133,10 @@ class SimBench:
         self._dut: DeviceModel | None = None
         self._state_mtime: tuple[int, int] | None = None
         self.requested = "none"
+        self.matrix = matrix
+        self.direct_bench = direct_bench
+        if direct_bench is not None:
+            return  # Reuse the portal's configured part in direct-wired mode.
         shared = read_state()
         if shared is not None:
             self._load(shared)
@@ -141,6 +146,10 @@ class SimBench:
     # -- configuration -----------------------------------------------------
     @property
     def dut(self) -> DeviceModel | None:
+        if self.matrix and self.matrix.engaged:
+            return MODELS[SLOT_PARTS[self.matrix.slot - 1]] if self.matrix.slot else None
+        if self.direct_bench is not None:
+            return self.direct_bench.dut
         path = _state_path()
         if path is not None:
             try:
@@ -189,12 +198,14 @@ class SimBench:
 
     @property
     def active(self) -> bool:
-        return self.dut is not None
+        return bool(self.matrix and self.matrix.engaged) or self.dut is not None
 
 
     # -- AC path -----------------------------------------------------------
     def stimulus(self) -> dict[str, Any] | None:
         """The AC source driving the IN node: generator CH1, else the scope Gen Out."""
+        if self.matrix and self.matrix.engaged and self.matrix.source != "fgen":
+            return None
         if self.fgen is not None:
             channel = self.fgen.channels.get(1, {})
             if channel.get("channel_output_enabled"):
@@ -247,6 +258,8 @@ class SimBench:
         """Terminal voltage, current and regulation mode of the PSU into the part."""
         if not enabled:
             return 0.0, 0.0, "CV"
+        if self.matrix and self.matrix.engaged and self.matrix.source != "psu":
+            return set_v, 0.0, "CV"
         if self.dut is None or self.dut.kind != "two_terminal" or self.dut.current is None:
             return set_v, 0.0, "CV"
         current = self.dut.current
@@ -265,6 +278,11 @@ class SimBench:
                 "power_w": voltage * current, "regulation": mode}
 
     def dmm_value(self, function: str) -> float | None:
+        if self.matrix and self.matrix.engaged:
+            if not self.matrix.meter or not self.matrix.slot:
+                return None
+            if function == "DCV" and (self.matrix.source != "psu" or self.matrix.meter != "IN"):
+                return 0.0
         if function == "RES":
             if self.psu is not None and self.psu.output_enabled:
                 return None            # never trust ohms on a powered part

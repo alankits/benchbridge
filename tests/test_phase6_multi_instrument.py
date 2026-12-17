@@ -17,7 +17,11 @@ import server.mcp_server as mcp_module
 import web.api as api
 
 
-def test_inventory_device_discovery_includes_all_four_instruments():
+def test_inventory_device_discovery_includes_all_four_instruments(monkeypatch):
+    for key in (
+        "BENCH_INVENTORY_PATH", "VISA_RESOURCE", "PSU_VISA_RESOURCE", "FGEN_VISA_RESOURCE", "DMM_VISA_RESOURCE",
+    ):
+        monkeypatch.delenv(key, raising=False)
     inventory = load_inventory()
     assert {item["device_id"] for item in inventory["devices"]} >= {"scope", "psu", "fgen", "dmm"}
     assert {item["device_id"]: item["visa_resource"] for item in inventory["devices"]} == {

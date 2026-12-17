@@ -6,13 +6,14 @@ from .bench_model import BENCH
 
 
 class SimFunctionGeneratorDriver:
-    def __init__(self) -> None:
+    def __init__(self, bench=BENCH) -> None:
+        self.bench = bench
         self.channels = {channel: {"channel": channel, "function": "SIN", "freq_hz": 1000.0,
                                    "vpp": 1.0, "offset_v": 0.0, "phase_deg": 0.0,
                                    "duty_cycle": 50.0, "load": "INF",
                                    "channel_output_enabled": False}
                          for channel in (1, 2)}
-        BENCH.fgen = self
+        self.bench.fgen = self
 
     @property
     def output_enabled(self) -> bool:

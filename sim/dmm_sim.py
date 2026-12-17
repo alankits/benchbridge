@@ -6,7 +6,8 @@ from .bench_model import BENCH
 class SimDigitalMultimeterDriver:
     _values = {"DCV": (1.2345, "V"), "RES": (1000.0, "ohm")}
 
-    def __init__(self) -> None:
+    def __init__(self, bench=BENCH) -> None:
+        self.bench = bench
         self.function = "DCV"
         self._last_value = None
         self.settings = {"range": "AUTO", "nplc": 1.0, "auto_zero": True,
@@ -33,8 +34,8 @@ class SimDigitalMultimeterDriver:
             return {"function": self.function, "value": self._last_value,
                     "unit": self._values[self.function][1], **self.settings}
         value, unit = self._values[self.function]
-        if BENCH.active:
-            value = BENCH.dmm_value(self.function)
+        if self.bench.active:
+            value = self.bench.dmm_value(self.function)
             if value is None:  # open circuit or overload
                 self._last_value = None
                 return {"function": self.function, "value": None, "overload": True, "unit": unit, **self.settings}

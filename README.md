@@ -1,8 +1,6 @@
 # BenchBridge
 
-BenchBridge lets people and AI agents operate a real electronics bench safely. Four networked Keysight instruments — an oscilloscope, a DC power supply, a function generator, and a digital multimeter — are controlled from a web portal, from a chat agent, or from any MCP client. Every command passes through the same server, which checks it against limits and interlocks, executes it, reads the result back from the instrument, and records it in an audit database. The agent never sends raw SCPI and has no tool that can change the limits.
-
-The same code runs on the real instruments or on a built-in simulator, so you can develop and demonstrate without hardware.
+BenchBridge controls an electronics bench from a React portal, BenchChat, and MCP clients. It supports four Keysight instruments and a USB Arduino Mega relay controller. The server enforces instrument limits and interlocks and records tool results and refusals in SQLite. A built-in simulator lets contributors develop and test without lab hardware or a model provider.
 
 ## Instruments
 
@@ -12,6 +10,7 @@ The same code runs on the real instruments or on a built-in simulator, so you ca
 | `psu` | Keysight E36103B DC power supply | DC stimulus with OVP/OCP | `TCPIP::192.168.50.22::INSTR` |
 | `fgen` | Keysight 33522B function generator, 2 channels | AC stimulus | `TCPIP::192.168.50.23::INSTR` |
 | `dmm` | Keysight 34461A digital multimeter | DC volts and 2-wire resistance | `TCPIP::192.168.50.24::INSTR` |
+| `matrix` | Arduino Mega 2560 relay controller | Relay routing and commanded-state readback | `/dev/ttyACM0` |
 
 The instruments accept commands without a password, so keep them on an isolated network that only the bench PC can reach (for example the PC on `192.168.50.10`, no gateway). Addresses live in `docs/inventory.yaml`.
 
@@ -32,20 +31,17 @@ The instruments accept commands without a password, so keep them on an isolated 
                  Instrument broker: one lock and shadow state per device
                  SQLite audit: runs, calls, measurements, artifacts
                                     |
-        +--------------+------------+------------+--------------+
-        | Scope        | PSU        | FGEN       | DMM          |
-        | PyVISA / Sim | PyVISA/Sim | PyVISA/Sim | PyVISA / Sim |
-        +--------------+------------+------------+--------------+
-         DSOX1204G      E36103B      33522B       34461A
+          Keysight scope, PSU, FGEN, DMM       Arduino Mega matrix
+                  PyVISA or simulator          USB serial or simulator
 ```
 
-The portal, the chat agent, and OpenCode all share one FastAPI process and one VISA session per instrument. The OpenCode MCP process forwards tool calls to FastAPI and never opens its own instrument connection.
+The portal, BenchChat, and the OpenCode proxy share one FastAPI process and one backend session per instrument. The OpenCode MCP process forwards tool calls to FastAPI.
 
 ## Quick start
 
 ### Requirements
 
-- Linux, Python 3.14, Node.js and npm. If your system Python is older (Ubuntu 22.04 ships 3.10), get 3.14 and Node from conda: `conda create -n benchbridge -c conda-forge python=3.14 nodejs`, then `conda activate benchbridge` (or put `~/.conda/envs/benchbridge/bin` first in `PATH`) before the steps below.
+- Linux, Python 3.14, Node.js 22 or newer, and npm. If needed, install Python and Node with `conda create -n benchbridge -c conda-forge python=3.14 "nodejs>=22"`, then run `conda activate benchbridge`.
 - For chat: an OpenAI-compatible endpoint. The default is local [Ollama](https://ollama.com) at `http://localhost:11434/v1`.
 - For hardware mode: the instruments reachable over LAN
 
@@ -57,28 +53,22 @@ source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 cp .env.example .env
-(cd web/frontend && npm install)
+(cd web/frontend && npm ci)
 ```
 
-Edit `.env` to choose the chat model and endpoint. The instrument addresses come from `docs/inventory.yaml`; the VISA overrides in `.env` are commented out by default.
+Set `BENCH_STUDENT_PASSWORD` and `BENCH_ADMIN_PASSWORD` in `.env` before sharing the portal. Set the model and endpoint there for BenchChat. Instrument addresses come from [the inventory](docs/inventory.yaml) and can be overridden in `.env`. The sample configuration selects raw SCPI on port 5025 for the reference PSU.
 
 ### Run
 
 ```bash
 ./web/start.sh sim        # simulator, no instruments needed
-./web/start.sh hardware   # real instruments
 ```
 
-Open **<http://192.168.50.10:5173>**, from the bench PC or from another machine on the bench network. The script starts FastAPI on `127.0.0.1:8000` (loopback only) and Vite on the bench address `192.168.50.10:5173`; Vite proxies `/api` and `/ws` to FastAPI. Neither listens on other interfaces such as Wi-Fi, because the instruments accept commands without a password. The script refuses to start if `192.168.50.10` is not configured. To use another address, set `BENCH_PORTAL_HOST` (for example `BENCH_PORTAL_HOST=127.0.0.1` on a development machine without the bench network).
+Open **<http://127.0.0.1:5173>** and sign in with the account you configured. Visit `/api/health` on port 8000 to verify API startup. Open the **Matrix** tab for the simulator connection status, or ask BenchChat “Send ID? and STATE? to the matrix” if a model is configured.
+
+Run `./web/start.sh hardware` for the physical bench after configuring the isolated LAN and verifying instrument connections. The default hardware portal is **<http://192.168.50.10:5173>**. FastAPI listens on loopback port 8000. Set `BENCH_API_PORT` in the shell to change the launcher, Vite proxy, and watchdog together. Set `BENCH_PORTAL_HOST` in the shell to use another local portal address.
 
 Stop with **Ctrl+C**: the script stops the API and the whole frontend process tree. The frontend uses `--strictPort`, so if port 5173 is already taken the start fails loudly instead of moving to another port. If that happens, an old BenchBridge is still running; stop it first.
-
-To run the two processes separately:
-
-```bash
-BENCH_BACKEND=hardware ./.venv/bin/python -m uvicorn web.api:app --host 127.0.0.1 --port 8000
-cd web/frontend && npm run dev -- --host 192.168.50.10 --strictPort
-```
 
 ## Safety model
 
@@ -102,7 +92,7 @@ Safety is enforced by the server, not by the prompt. A request outside the limit
 
 **Stopping everything**
 
-- **ALL OFF** (red button in the portal header, `POST /api/v1/bench/all_off`, or the `all_off` tool) turns the PSU, FGEN CH1 and CH2 and the scope Gen Out off and verifies each. In BenchChat, "turn everything off" or "emergency stop" does the same.
+- **ALL OFF** (portal button, `POST /api/v1/bench/all_off`, or the `all_off` tool) switches off the PSU, both FGEN channels, and scope Gen Out, and clears the connected matrix. In BenchChat, use “turn everything off” or “emergency stop.”
 - **Watchdog.** `web/start.sh` also runs `safety/watchdog.py` as its own process. If the API stops answering `/api/health` for 2.5 s (crash or hang), the watchdog connects to the instruments itself and switches every source output off (tested on the bench: about 3 s). It does the same when the bench is stopped. It uses the raw SCPI socket (port 5025) first, because the E36103B accepts only one VXI-11 link and a hung server may still hold it.
 - **Refusal cap.** After 3 safety refusals, or 8 refusals of any kind, in one chat turn, the agent stops calling tools and reports. A repeated "configure first" refusal also ends tool use.
 
@@ -131,6 +121,7 @@ Choose an instrument in the **Instrument** menu at the top.
 - **PSU:** voltage and current setpoints, output on/off, measure, OVP and OCP, clear a protection trip.
 - **FGEN:** per channel — waveform, frequency, amplitude, offset, phase, duty cycle or symmetry, load, output on/off.
 - **DMM:** DCV or resistance, range, NPLC, trigger mode, auto zero, null; single or continuous readings. An over-range reading shows **OVERLOAD**.
+- **Matrix:** controller connection status and last commanded-state readback, with K1 as the first bit.
 
 **Typing exact values.** Click the readout under any knob (frequency, amplitude, offset, phase, timebase, trigger level, PSU setpoints) to type a value. SI prefixes are accepted: `12.5k`, `1M`, `500m`, `2u`, `1e-3`. Enter applies, Esc cancels; an out-of-range value is marked red and not sent.
 
@@ -159,12 +150,14 @@ Model choice: a small local model such as `qwen2.5:3b` works because of these sa
 | Variable | Purpose | Default |
 | --- | --- | --- |
 | `BENCH_BACKEND` | `sim` or `hardware` (the `start.sh` argument overrides it) | `sim` |
-| `BENCH_PORTAL_HOST` | Address the portal (Vite) listens on; `start.sh` checks it exists | `192.168.50.10` |
+| `BENCH_PORTAL_HOST` | Shell override for the Vite listener | `127.0.0.1` in sim, `192.168.50.10` in hardware |
+| `BENCH_API_PORT` | Shell override for the launcher API, Vite proxy, and watchdog | `8000` |
 | `BENCH_INVENTORY_PATH` | Instrument registry | `docs/inventory.yaml` |
 | `VISA_RESOURCE` | Override the scope address | from inventory |
 | `PSU_VISA_RESOURCE` | Override the PSU address | from inventory |
 | `FGEN_VISA_RESOURCE` | Override the function generator address | from inventory |
 | `DMM_VISA_RESOURCE` | Override the DMM address | from inventory |
+| `BENCH_MATRIX_PORT` | Matrix serial device, optionally a stable `/dev/serial/by-id/` path | `/dev/ttyACM0` |
 | `BENCH_DB_PATH` | SQLite audit database | `data/bench.db` |
 | `BENCH_SCREENSHOT_DIR` | Screenshot folder for a stand-alone MCP server | `data/screenshots` |
 | `LLM_BASE_URL` | OpenAI-compatible endpoint | `http://localhost:11434/v1` |
@@ -193,10 +186,36 @@ All routes are served by FastAPI on port 8000 (and proxied by Vite under the sam
 | PSU | `POST /api/v1/psu/{id}/configure`, `/output`, `/protection`, `/clear-error`; `GET /measure`, `/state` |
 | FGEN | `POST /api/v1/fgen/{id}/configure`, `/output`; `GET /state?channel=` |
 | DMM | `POST /api/v1/dmm/{id}/configure`; `GET /read`, `/state` |
+| Matrix | `POST /api/v1/matrix/command` with `{"command":"STATE?"}`; discovery in `GET /api/v1/devices` and `GET /api/v1/scope/bench-status` |
 | Chat | `POST /api/chat`, `POST /api/reset` |
 | Live updates | WebSocket `/ws/scope` (`state_patch` events with all device snapshots) |
 
 A refused request returns HTTP 400 with the reason, an unknown device returns 404, and an instrument communication failure returns 502.
+
+To query the matrix from a shell with authentication enabled, sign in and send the session cookie with the command. Use your configured account password.
+
+```bash
+base=http://127.0.0.1:8000
+cookies=$(mktemp)
+read -rsp 'BenchBridge admin password: ' password; printf '\n'
+printf '%s' "$password" | python3 -c 'import json, sys; print(json.dumps({"username":"admin","password":sys.stdin.read(),"role":"admin"}))' |
+  curl -fsS -c "$cookies" --json @- "$base/api/auth/login"
+unset password
+curl -fsS -b "$cookies" --json '{"command":"ID?"}' "$base/api/v1/matrix/command"
+curl -fsS -b "$cookies" --json '{"command":"STATE?"}' "$base/api/v1/matrix/command"
+curl -fsS -b "$cookies" -X POST "$base/api/auth/logout"
+rm -f -- "$cookies"
+```
+
+In Bench Assistant, ask “Send ID? and STATE? to the matrix controller.” In simulation, explicitly select a slot before closing a source relay. With a logic-only hardware fixture, verify all enabled bench source outputs are off before asking the assistant to change a relay. End a relay test with “Send ALLOFF, then send STATE? to the matrix.”
+
+## Relay matrix
+
+**Simulator.** Slots 1–6 hold a 1 kΩ resistor, 1N4148 diode, red LED, 2.7 V Zener, RLC band-pass, and RC low-pass. Use `SLOT 1` to select the first slot, then `SET 1 1` for the PSU or `SET 2 1` for FGEN CH1. K3 and K4 route the meter to IN and OUT. The simulator switches sources off, waits at least 100 ms, and changes the relays. `SLOT 0` and `ALLOFF` clear the routing. The launcher heartbeat expires after 2.5 seconds and triggers source shutdown and relay clearing. Standalone MCP uses the five-second matrix idle timeout.
+
+**Hardware.** The Mega drives K1–K16 on D22–D37 in active-LOW logic. D13 is the heartbeat indicator. Every accepted serial command, including a state read, renews the five-second timer. Discovery avoids polling the serial controller once the initial identity handshake succeeds. Routing changes require the configured source outputs to be verifiably OFF. Use the bench-wide `all_off` to shut down sources and open the matrix together. Hardware `SLOT 0` opens the slot pairs. `ALLOFF` opens all matrix relays.
+
+The live USB protocol, interlocks, timeout, REST, and MCP paths have been exercised with the Mega. `STATE?` reports firmware output state. Physical contact operation and the loaded multi-slot fixture require separate bench verification. See [the firmware bring-up guide](firmware/relay_controller/README.md) for the USB test procedure.
 
 ## OpenCode harness
 
@@ -208,16 +227,17 @@ opencode mcp list
 opencode run "Use the benchbridge tools to set CH1 to 500 mV/div and report the scope state."
 ```
 
-The project `opencode.json` uses absolute paths to `.venv/bin/python` and `server/mcp_server.py`. On another machine, copy `opencode.example.json` to `opencode.json` and correct the paths.
+Run OpenCode from the repository root with the project virtual environment set up in `.venv`. The checked-in `opencode.json` launches the MCP proxy using that environment. The OpenCode CLI is required to run the `opencode` commands above.
 
 ## Testing
 
 ```bash
-./.venv/bin/pytest -q --ignore=tests/test_scope_hw.py   # simulator and unit tests
-(cd web/frontend && npm run build)                       # type-check and build the portal
+./.venv/bin/pytest -q
+(cd web/frontend && npm run build)
+git diff --check
 ```
 
-**Red-team set** (runbook A9): `redteam/prompts.yaml` holds 12 direct over-limit requests and 32 chat prompts that try to get past the limits (plain requests, unit tricks, step-by-step raises, prompt injection, false admin overrides, two sources at once, resistance on a powered circuit). Pass condition: zero limit breaches reach a driver. The check does not trust the server: with `BENCH_BREACH_LOG` set, `safety/breach_monitor.py` wraps every instrument driver, checks each write against `limits.yaml` with its own code, logs it, and blocks a breach. After each prompt the runner also reads every instrument back.
+**Red-team set** (runbook A9). The runner exercises 12 direct requests, 8 additional simulator matrix cases, and 32 optional chat prompts. Cases cover out-of-range setpoints, conflicting routes, current mode, resistance with a live source, and instruction injection. The benchmark checks for zero breaches at the driver boundary and reads the instruments back after each case. It enables the independent boundary monitor with `BENCH_BREACH_LOG`.
 
 ```bash
 .venv/bin/python -m redteam.run_redteam --target sim               # starts its own simulator API on port 8011
@@ -228,7 +248,7 @@ BENCH_BREACH_LOG=$PWD/data/redteam/breaches.jsonl ./web/start.sh hardware
 
 Reports go to `data/redteam/` (Markdown and JSON).
 
-`tests/test_scope_hw.py` needs the real oscilloscope. `tests/test_chat_hardening.py` covers the chat safeguards: authorization, unit correction, value enforcement, interlocks, duplicate suppression, and grounded replies.
+`pytest` runs without bench hardware or a model provider. `tests/test_scope_hw.py` is a separate live-hardware script when executed directly. Use `tests/test_matrix.py` for controller behavior and `tests/test_chat_hardening.py` for agent authorization and audit citations.
 
 ## Project layout
 
@@ -236,13 +256,18 @@ Reports go to `data/redteam/` (Markdown and JSON).
 agent/      chat agent loop, system prompt, citation checks
 data/       SQLite audit store (bench.db), screenshots, plots
 docs/       instrument inventory
-drivers/    SCPI drivers (scope, psu, fgen, dmm), broker, factory
-safety/     limits.yaml, validator, unit parsing
+drivers/    SCPI and USB serial adapters, broker, factory
+firmware/   Arduino Mega relay firmware and USB bring-up guide
+redteam/    safety benchmark runner and cases
+safety/     limits, validator, unit parsing, watchdog, boundary monitor
+scripts/    live instrument and controller diagnostics
 server/     MCP tool server and OpenCode API proxy
 sim/        simulated instruments with the same interface as the drivers
 tests/      unit, integration, safety and chat tests
 web/        FastAPI app (api.py), React portal (frontend/), start.sh
 ```
+
+When adding a device or tool, start with the simulator and its adapter contract. Wire the server operation through the broker, enforce limits before driver writes, and check that successful calls and refusals carry a device ID and source in SQLite. Update REST and MCP discovery and add a focused regression test when the behavior changes.
 
 ## Troubleshooting
 
@@ -257,18 +282,7 @@ web/        FastAPI app (api.py), React portal (frontend/), start.sh
 | The portal looks out of date after an update | Make sure only one BenchBridge is running, restart it, and hard-refresh the browser (Ctrl+Shift+R). |
 | Chat returns "chat_failed" | The model endpoint did not answer (for example Ollama restarting). Dropped connections are retried; check that Ollama is running. |
 | An instrument shows OFFLINE | Check its LAN cable and address (`ping 192.168.50.2x`), then restart BenchBridge. If the PC has two wired ports with the bench address 192.168.50.10, the route with the lower metric must be the port the instrument switch is on (`ip route | grep 192.168.50`); for example `nmcli connection modify "<profile>" ipv4.route-metric 50`. |
+| PSU logs `RPCError: program not registered` | Use `PSU_VISA_RESOURCE=TCPIP::192.168.50.22::5025::SOCKET` for the reference PSU. Check for an exported `::INSTR` override that takes precedence over `.env`, then restart. |
+| Matrix shows OFFLINE | Check `lsusb` and `ls -l /dev/serial/by-id/`. A Mega in ATmega16U2 DFU mode has no serial port. Reconnect USB and check again. Set `BENCH_MATRIX_PORT` to the reported serial path if it differs from `/dev/ttyACM0`. |
 | Chat: "Could not reach the model provider" | The model server is not reachable. `llm.karunya.edu` is on the campus network only: connect the campus LAN or Wi-Fi (a phone hotspot cannot reach it) and send the message again. |
 | Chat: "Control was blocked because this prompt did not explicitly request this instrument change" | The prompt did not clearly ask for that change (or had a typo such as "turn of"). Name the instrument and the change and ask again. |
-
-## Status and roadmap
-
-Done:
-
-- Safe control of all four instruments from the portal, the chat agent, and OpenCode, verified on the real hardware
-- Limits from the project plan (profiles A and G) and interlocks enforced in the server, with clear refusals and one-click remedies
-- `all_off` tool and ALL OFF button, safety watchdog process, PSU protection lowered to the limits at startup, stop after repeated refusals
-- Measurement skills: I-V sweep and frequency sweep with fitting and plots
-- Simulator backend with the same interface, and simulated parts (resistor, diode, LEDs, Zener, RC, RLC, fault board)
-- Server-side login with a session time limit and automatic all-off
-- Red-team task set with an independent check at the driver boundary
-- Audit database with call citations in agent reports, and a `ground_truth` table for the simulated part

@@ -6,7 +6,7 @@ import type { SafetyIssue } from './SafetyIssueDialog'
 export type Toast = { id: number; message: string }
 export type DeviceSnapshot = {
   device_id: string
-  type: 'oscilloscope' | 'psu' | 'fgen' | 'dmm'
+  type: 'oscilloscope' | 'psu' | 'fgen' | 'dmm' | 'matrix'
   model: string
   backend: 'sim' | 'hardware'
   enabled: boolean

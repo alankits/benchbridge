@@ -9,6 +9,7 @@ DUT and confirming all PSU, generator, and scope-generator outputs are OFF.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import os
 import sys
 from typing import Any
@@ -22,6 +23,48 @@ FGEN_RESOURCE = os.environ.get("FGEN_VISA_RESOURCE", "TCPIP::192.168.50.23::INST
 DMM_RESOURCE = os.environ.get("DMM_VISA_RESOURCE", "TCPIP::192.168.50.24::INSTR")
 TIMEOUT_MS = 10000
 MAX_ERROR_ENTRIES = 50
+DEVICES = (("SCOPE", SCOPE_RESOURCE), ("PSU", PSU_RESOURCE),
+           ("FGEN", FGEN_RESOURCE), ("DMM", DMM_RESOURCE))
+OUTPUTS = {"SCOPE": ((":WGEN:OUTP 0", ":WGEN:OUTP?"),),
+           "PSU": ((":OUTP OFF", ":OUTP?"),),
+           "FGEN": ((":OUTP1 OFF", ":OUTP1?"), (":OUTP2 OFF", ":OUTP2?"))}
+
+
+def check_connectivity() -> int:
+    """Query each instrument independently, with OFF as the only setting written."""
+    failed = False
+    with closing(pyvisa.ResourceManager("@py")) as manager:
+        for label, resource in DEVICES:
+            step = "open_resource"
+            try:
+                with manager.open_resource(resource, open_timeout=2500) as instrument:
+                    instrument.timeout = 2500
+                    if label in {"FGEN", "DMM"} or resource.upper().endswith("::SOCKET"):
+                        instrument.read_termination = "\n"
+                        instrument.write_termination = "\n"
+                    print(f"{label}: opened {resource}")
+                    outputs = OUTPUTS.get(label, ())
+                    for command, _query in outputs:
+                        step = command
+                        instrument.write(command)
+                    for _command, query in outputs:
+                        step = query
+                        reply = instrument.query(query).strip()
+                        print(f"{label} {query} -> {reply!r}")
+                        failed |= reply.upper() not in {"0", "OFF"}
+                    step = "*IDN?"
+                    identity = instrument.query(step).strip()
+                    print(f"{label} {step} -> {identity!r}")
+                    step = ":SYST:ERR?"
+                    error = instrument.query(step).strip()
+                    print(f"{label} {step} -> {error!r}")
+                    failed |= not identity or error.split(",", 1)[0] not in {"0", "+0"}
+                    step = "close_resource"
+                print(f"{label}: session closed")
+            except Exception as exc:
+                print(f"{label} {resource} {step}: {type(exc).__name__}: {exc}")
+                failed = True
+    return int(failed)
 
 
 def drain_errors(instrument: Any, label: str) -> list[str]:
@@ -55,10 +98,7 @@ def run(confirm_sources_off: bool) -> None:
     manager = pyvisa.ResourceManager("@py")
     instruments: dict[str, Any] = {}
     try:
-        for label, resource in (
-            ("SCOPE", SCOPE_RESOURCE), ("PSU", PSU_RESOURCE),
-            ("FGEN", FGEN_RESOURCE), ("DMM", DMM_RESOURCE),
-        ):
+        for label, resource in DEVICES:
             instruments[label] = open_resource(manager, resource, label)
 
         for label, instrument in instruments.items():
@@ -188,7 +228,10 @@ def run(confirm_sources_off: bool) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--connectivity-only", action="store_true",
+                      help="send source OFF commands and verify identity, output states and SCPI error status")
+    mode.add_argument(
         "--confirm-sources-off", action="store_true",
         help="run MEAS:RES? after you have isolated the DUT and verified every source output is OFF",
     )
@@ -202,6 +245,8 @@ def main() -> int:
             print("Resistance probe cancelled; continuing with voltage and generator checks.")
             args.confirm_sources_off = False
     try:
+        if args.connectivity_only:
+            return check_connectivity()
         run(args.confirm_sources_off)
     except Exception as exc:
         print(f"SCPI diagnostic failed: {type(exc).__name__}: {exc}", file=sys.stderr)

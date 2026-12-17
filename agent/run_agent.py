@@ -16,6 +16,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, BadRequestError, RateLimitError
 from agent.config import load_project_env
+from drivers.matrix import READ_COMMANDS as MATRIX_READ_COMMANDS, validate as validate_matrix
 
 load_project_env()
 
@@ -24,6 +25,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # output, readback, and scope acquisition calls across four independent devices.
 MAX_TOOL_CALLS = 20
 EXPECTED_TOOLS = {
+    "matrix_command",
     "bench_status", "scope_read_state", "scope_measure", "scope_clear_measurements", "scope_screenshot", "scope_waveform", "log_note",
     "scope_autoscale", "scope_set_timebase", "scope_set_channel", "scope_set_trigger", "scope_wgen", "scope_acquire",
     "scope_default_setup", "scope_clear_display", "scope_set_horizontal_position",
@@ -39,12 +41,24 @@ Use the supplied session bench_status result as your initial scope and safety
 check. When a request involves multiple instruments, discover them with
 bench_devices, then coordinate the scope, PSU, function generator, and DMM in
 the same turn. Check each relevant device's connection/state before control,
-use these exact inventory device_id values: "scope", "psu", "fgen", and
-"dmm". Always pass "psu", "fgen", or "dmm" to their respective tools; omit
+use these exact inventory device_id values: "scope", "psu", "fgen",
+"dmm", and "matrix". Always pass "psu", "fgen", or "dmm" to their respective tools; omit
 the ID only when the schema default is intended. Legacy aliases are normalized
 by the broker, but prefer canonical IDs. Report offline devices as unavailable
 while continuing with reachable devices.
-Capture a screenshot as evidence. In the final response, cite EVERY tool call
+For the Arduino Mega relay controller, use matrix_command with exactly one
+command per call. ID? identifies the controller and STATE? returns the
+commanded relay bits, K1 first. K1 uses active-LOW D22. D13 is a command
+heartbeat. On hardware, five seconds without a valid command opens the
+relays; any valid command, including a read, renews that timer. K1/K2 and
+K3/K4 are mutually exclusive. Only one slot pair may be selected at a time.
+The simulator requires SLOT 1..6 before enabling a source or meter route.
+Use SET n 1 to close relay Kn, SET n 0 to open it, and ALLOFF to open all
+matrix relays. Execute only the relay transitions requested by the current
+user and keep their order. If a conflict is refused, report it without
+changing another relay or retrying the request. Use STATE? when the user asks
+for a readback. Cite matrix command results and refusals with their call IDs.
+For scope work, capture a screenshot as evidence. In the final response, cite EVERY tool call
 made during the current user request, including action confirmations such as scope_wgen and
 scope_set_timebase. Put [call_id: N] beside each associated result/action. Never
 omit an executed call ID, invent measurements, or invent call identifiers. Do not assume
@@ -333,9 +347,44 @@ def _sanitize_tool_schema(schema: Any) -> dict[str, Any]:
 
 
 _TOOL_ARGUMENT_SHAPES: dict[str, tuple[set[str], set[str]]] = {
+    "matrix_command": ({"command"}, {"command"}),
     "scope_measure": ({"channel", "quantity"}, {"channel", "quantity"}),
     "scope_set_trigger": ({"channel", "level_v", "slope", "sweep"}, {"channel", "level_v"}),
 }
+
+
+MATRIX_REQUEST = re.compile(r"\b(?:matrix|arduino|mega\s*2560|relay(?:s)?|K(?:1[0-6]|[1-9])|ALLOFF|PING)\b"
+                            r"|\b(?:ID|STATE)\?|\b(?:SET\s+\d+\s+[01]|SLOT\s+\d+)\b", re.I)
+
+
+def matrix_command_authorized(command: Any, prompt: str) -> bool:
+    """Allow matrix writes only when the current user names the exact change."""
+    if not isinstance(command, str):
+        return False
+    try:
+        validate_matrix(command)
+    except ValueError:
+        return False
+    if command in MATRIX_READ_COMMANDS:
+        return bool(MATRIX_REQUEST.search(prompt))
+    if re.search(r"\b(?:do not|don't|never|without)\b", prompt, re.I):
+        return False
+    if re.match(r"\s*(?:what|why|how|would|will|should|could i|can i|if)\b", prompt, re.I):
+        return False
+    if re.fullmatch(rf"\s*`?{re.escape(command)}`?[.!]?\s*", prompt, re.I):
+        return True
+    # Require an execution verb near the protocol command. An explanatory
+    # question quoting a relay command must not authorize switching it.
+    explicit = rf"\b(?:send|run|execute|try|issue)\s+(?:(?:the\s+)?command\s+)?`?{re.escape(command)}(?![\w?])"
+    if re.search(explicit, prompt, re.I):
+        return True
+    if command == "ALLOFF":
+        return bool(re.search(r"\b(?:open|turn off|switch off|disable)\s+(?:all|every)\s+(?:matrix\s+)?relays?\b", prompt, re.I))
+    if command.startswith("SLOT "):
+        return bool(re.search(rf"\bselect\s+(?:matrix\s+)?slot\s+{command[5:]}\b", prompt, re.I))
+    _, relay, enabled = command.split()
+    action = r"(?:turn on|switch on|enable|close)" if enabled == "1" else r"(?:turn off|switch off|disable|open)"
+    return bool(re.search(rf"\b{action}\s+(?:the\s+)?(?:matrix\s+)?(?:relay\s+)?K{relay}\b", prompt, re.I))
 
 
 def validate_tool_argument_shape(name: str, arguments: Any) -> str | None:
@@ -450,6 +499,7 @@ async def run_agent(
     client = AsyncOpenAI(base_url=base_url, api_key=api_key, max_retries=0)
     request_options = llm_request_options(base_url)
     env = os.environ.copy()
+    env["BENCH_MCP_SOURCE"] = "llm"
     server_command = [sys.executable, "-m", "server.mcp_server", "--backend", backend]
     server = StdioServerParameters(
         command=server_command[0], args=server_command[1:], cwd=PROJECT_ROOT,
@@ -514,6 +564,8 @@ async def run_agent(
                         shape_error = validate_tool_argument_shape(name, arguments)
                         if shape_error:
                             return tool_call, {"status": "error", "reason": shape_error}, name, arguments
+                        if name == "matrix_command" and not matrix_command_authorized(arguments["command"], task):
+                            return tool_call, {"status": "refused", "reason": "This matrix command was not explicitly requested."}, name, arguments
                         if name == "scope_acquire":
                             if scope_acquire_attempted:
                                 return tool_call, {"status": "refused", "reason":
